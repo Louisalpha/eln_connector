@@ -1,5 +1,6 @@
 {
   "name": "ineln-record-workbench",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "engines": { "node": "24.x" },
@@ -8,6 +9,7 @@
     "serve": "node src/local-gui-server.mjs",
     "mcp": "node src/ineln-mcp-server.mjs",
     "test": "node --test --test-isolation=none test/*.test.mjs",
-    "build:portable": "node scripts/build-portable-dist.mjs"
+    "build:portable": "node scripts/build-portable-dist.mjs",
+    "release:pack": "node scripts/package-release.mjs"
   }
 }
