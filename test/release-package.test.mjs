@@ -201,8 +201,8 @@ function checkPublished(fixture,result) {
   const notes = readFileSync(notesPath,'utf8');
   for (const word of [zipName,digest,String(archive.length),launcher,'完整解压','双击']) assert.ok(notes.includes(word),word);
   const files = inspectZipBuffer(archive);
-  assert.equal(files.length,23);
-  assert.equal(result.entryCount,23);
+  assert.equal(files.length,24);
+  assert.equal(result.entryCount,24);
   assert.deepEqual(files.map(e=>e.name).sort(),portableFiles.map(name=>folder+'/'+name).sort());
   for (const entry of files) {
     assert.equal(entry.flags & 0x0800,0x0800);
@@ -213,7 +213,7 @@ function checkPublished(fixture,result) {
   }
 }
 
-test('fresh build and in-place rebuild replace the three release artifacts with verified 23-file archives', t=>{
+test('fresh build and in-place rebuild replace the three release artifacts with verified 24-file archives', t=>{
   const f = buildFixture(t);
   const first = f.run();
   checkPublished(f,first);

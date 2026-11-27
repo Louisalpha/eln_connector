@@ -24,7 +24,7 @@ test('source checkout entry points work independently of portable artifacts', as
   assert.match(batch,/^@echo off\r\nchcp 65001/);
   assert.match(batch,/src\\local-gui-server\.mjs" --open/);
   assert.match(batch,/%USERPROFILE%\\\.cache\\codex-runtimes/);
-  for (const filename of ['src/pdf-record-compiler.mjs','src/record-blocks.mjs','prompts/agent.md']) {
+  for (const filename of ['src/pdf-record-compiler.mjs','src/record-blocks.mjs','src/runtime-logger.mjs','prompts/agent.md']) {
     assert.ok(PORTABLE_SOURCES.includes(filename));
     await access(path.join(projectRoot,filename));
   }
@@ -48,13 +48,13 @@ test('portable build, Windows launcher and user guide agree on the UTF-8 executa
   assert.match(build, /Get-ChildItem -LiteralPath \$destination -Recurse -Force -File/);
 });
 
-test('Node packaging uses the same 20 project files and single-file cleanup as the Windows build', async () => {
+test('Node packaging uses the same 21 project files and single-file cleanup as the Windows build', async () => {
   const [powershell, node] = await Promise.all(['ps1', 'mjs'].map(ext =>
     readFile(new URL('../scripts/build-portable-dist.' + ext, import.meta.url), 'utf8')));
   const sourceBlock = powershell.match(/^\$sources\s*=\s*@\(([\s\S]*?)^\)/m);
   assert.ok(sourceBlock, 'PowerShell package source list');
   const expected = Array.from(sourceBlock[1].matchAll(/'([^']+)'/g), match => match[1].replaceAll('\\', '/'));
-  assert.equal(new Set(expected).size, 20);
+  assert.equal(new Set(expected).size, 21);
   assert.deepEqual(PORTABLE_SOURCES.map(file => file.replaceAll('\\', '/')).sort(), expected.sort());
   assert.ok(node.includes('鹰谷实验记录助手.exe'));
   assert.doesNotMatch(node, /\b(?:rm(?:Sync)?|rmdir)\s*\(/);

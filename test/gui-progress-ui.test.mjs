@@ -65,6 +65,7 @@ class Element {
   showModal() { this.open = true; }
   close() { this.open = false; }
   focus() {}
+  click() { if (!this.disabled) return this.onclick?.({target:this,preventDefault(){}}); }
   addEventListener(type, handler) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(handler);
@@ -85,7 +86,28 @@ function elementTree(node) {
 }
 function workspace(mockFetch, state = {current:false}) {
   const document = elementTree(parseHtml(page));
-  document.createElement = tag => new Element(tag);
+  document.body = document.querySelector('body');
+  const downloads = [], blobs = new Map(), revoked = [];
+  let nextBlob = 0;
+  class PageURL extends URL {
+    static createObjectURL(blob) {
+      const url = 'blob:test/' + (++nextBlob);
+      blobs.set(url,blob);
+      return url;
+    }
+    static revokeObjectURL(url) {
+      assert.ok(blobs.delete(url));
+      revoked.push(url);
+    }
+  }
+  document.createElement = tag => {
+    const element = new Element(tag);
+    if (tag === 'a') element.onclick = () => {
+      assert.equal(element.parent,document.body);
+      downloads.push({name:element.download,url:element.href,blob:blobs.get(element.href)});
+    };
+    return element;
+  };
   document.createDocumentFragment = () => new Element('#fragment');
   const get = document.getElementById = id => {
     const element = document.querySelector('#' + id);
@@ -102,9 +124,9 @@ function workspace(mockFetch, state = {current:false}) {
     if (url === '/api/workbench') return typeof state === 'function' ? state(options) : Response.json(state);
     return mockFetch(url, body, options);
   };
-  runInNewContext(script, {document, fetch, URL, location:{href:'http://127.0.0.1/?token=synthetic-local-token'},
-    scrollTo() {}, setInterval, clearInterval, TextDecoderStream, AbortController}, {filename:'ui/app.js'});
-  return {get, document, calls};
+  runInNewContext(script, {document, fetch, URL:PageURL, Blob, location:{href:'http://127.0.0.1/?token=synthetic-local-token'},
+    scrollTo() {}, setInterval, clearInterval, setTimeout, TextDecoderStream, AbortController}, {filename:'ui/app.js'});
+  return {get, document, calls, downloads, revoked};
 }
 async function until(check) {
   for (let n = 0; n < 200; n++) {
@@ -113,6 +135,45 @@ async function until(check) {
   }
   assert.fail('page did not receive the expected event');
 }
+
+test('both log downloads stay active while a streaming AI job holds the workbench controls', async () => {
+  let stream;
+  const stamp = '2026-01-01T12-34-56-000Z';
+  const names = {all:'鹰谷助手日志-全部-'+stamp+'.log',warn:'鹰谷助手日志-告警与错误-'+stamp+'.log'};
+  const summary = {total:9,warnCount:2,errorCount:1};
+  const lines = {all:'info and warnings',warn:'warnings only'};
+  const {get,downloads,revoked,document} = workspace(async (url,body,options) => {
+    if (url === '/api/organize-stream') return new Response(new ReadableStream({start(controller){stream=controller;}}));
+    const scope = new URL(url,'http://127.0.0.1').searchParams.get('scope');
+    assert.equal(url,'/api/logs?scope='+scope);
+    assert.equal(options.method,'GET');
+    return Response.json({ok:true,scope,fileName:names[scope],summary,content:lines[scope]});
+  },{current:true,name:'纸卡.txt',revision:1,bundle:paperBundle,blocks:paperBlocks,logSummary:{total:1,warnCount:0,errorCount:0}});
+  await until(()=>get('document').srcdoc);
+  assert.match(get('logStats').textContent,/已记录 1 条/);
+  get('aiBase').value='http://fictional.local/v1';
+  const processing = get('retryAi').click();
+  try {
+    await until(()=>stream && !get('stopAi').disabled);
+    stream.enqueue(new TextEncoder().encode(JSON.stringify({type:'activity',phase:'thinking',logSummary:summary})+'\n'));
+    await until(()=>get('logStats').textContent.includes('告警/错误 3 条'));
+    for (const [button,scope] of [['exportAllLogs','all'],['exportWarnLogs','warn']]) {
+      assert.equal(get('publish').disabled,true);
+      assert.equal(get(button).disabled,false);
+      await get(button).click();
+      const download=downloads.at(-1);
+      assert.equal(download.name,names[scope]);
+      assert.equal(await download.blob.text(),lines[scope]);
+    }
+    await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(revoked.length,2);
+    assert.equal(document.body.querySelectorAll('a').length,0);
+  } finally {
+    stream.enqueue(new TextEncoder().encode('{"type":"done"}\n'));
+    stream.close();
+    await processing;
+  }
+});
 
 test('workbench renders each NDJSON batch while allowing manual edits, stop and retry', async () => {
   const original = {metadata:{title:'Paper',keywords:'lamp'}, materialsRows:[['card','','','','','']],

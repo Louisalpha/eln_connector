@@ -5,6 +5,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { createInElnClient, recordId } from './ineln-protocol.mjs';
 import { MfaRequiredError } from './ineln-auth.mjs';
 import { htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
+import { emitLog, logExtension } from './runtime-logger.mjs';
 
 const chunkSize = 33554432;
 const form = fields => new URLSearchParams(fields);
@@ -80,6 +81,8 @@ function bookList(value) {
 
 export async function listTargets(options = {}) {
   const client = options.client ?? createInElnClient(options);
+  const cookieCheck = !options.authSession && !options.credentials && !options.account;
+  const started = Date.now();
   try {
     const {data} = await client.requestDraftRoute('selection/get-book-list-template', {body: form({})});
     const page = String(options.page ?? 1), limit = String(options.limit ?? 30);
@@ -89,9 +92,12 @@ export async function listTargets(options = {}) {
       {body: form(filtered ? {book_id: recordId(options.bookId), page, limit} : {page, limit})});
     const result = {books: bookList(data?.bookListData), templates: data?.templateData ?? [],
       drafts: parseExperimentList(reply.data?.tableHtml || reply.data?.contentHtml || (reply.data?.tableHtml === '' ? '' : undefined))};
-    return client.assertSafeResult(result);
+    const safe = client.assertSafeResult(result);
+    if (cookieCheck) emitLog(options.onLog, 'info', 'auth.check', {ok:true,durationMs:Date.now()-started});
+    return safe;
   } catch (err) {
     if (err instanceof MfaRequiredError) return err.challenge;
+    if (cookieCheck) emitLog(options.onLog, 'warn', 'auth.check', {ok:false,durationMs:Date.now()-started});
     throw err;
   }
 }
@@ -151,7 +157,23 @@ export async function prepareAttachments(options) {
   return [...files.values()];
 }
 
-export async function uploadAttachment(client, relayId, file, {pollDelayMs=500, maxPolls=60, boundFileIds} = {}) {
+export async function uploadAttachment(client, relayId, file, options = {}) {
+  const suffix = path.extname(file.fileName).toLowerCase();
+  const extension = logExtension(suffix);
+  const meta = {extension, bytes:file.fileSize};
+  const started = Date.now();
+  emitLog(options.onLog, 'info', 'attachment.upload', meta);
+  let ok = false;
+  try {
+    const result = await transferAttachment(client, relayId, file, options);
+    ok = true;
+    return result;
+  } finally {
+    emitLog(options.onLog, ok ? 'info' : 'error', 'attachment.upload', {...meta,ok,durationMs:Date.now()-started});
+  }
+}
+
+async function transferAttachment(client, relayId, file, {pollDelayMs=500, maxPolls=60, boundFileIds}) {
   const {fileName, fileSize, lastModified, mimeType} = file;
   const chunks = Math.max(1, Math.ceil(fileSize / chunkSize));
   const fileFlag = createHash('md5').update(lastModified + ' ' + fileName + ' ' + fileSize).digest('hex');

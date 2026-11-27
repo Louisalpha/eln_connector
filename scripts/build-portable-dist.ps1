@@ -14,7 +14,7 @@ $sources = @(
     'src\ineln-view.mjs','src\ineln-protocol.mjs','src\ineln-auth.mjs',
     'src\ineln-headless-publisher.mjs','src\ineln-targets-attachments.mjs',
     'src\credential-store.mjs','src\local-ai-assistant.mjs','src\local-gui-server.mjs','src\ineln-mcp-server.mjs',
-    'src\pdf-record-compiler.mjs','src\record-blocks.mjs','prompts\agent.md',
+    'src\pdf-record-compiler.mjs','src\record-blocks.mjs','src\runtime-logger.mjs','prompts\agent.md',
     'ui\index.html','ui\style.css','ui\app.js','docs\使用说明-发给同门.md','docs\round-two-usage.md'
 )
 $copies = [ordered]@{}
@@ -59,7 +59,7 @@ try {
     }
     $files = @(Get-ChildItem -LiteralPath $destination -Recurse -Force -File)
     $forbidden = @($files | Where-Object { $_.Name -match '(?i)\.(cookie|dpapi|docx)(\.|$)' })
-    if ($forbidden.Count -ne 0 -or $files.Count -ne 23 -or $files.Count -ne ($copies.Count + 1)) { throw '便携包文件清单检查失败。' }
+    if ($forbidden.Count -ne 0 -or $files.Count -ne 24 -or $files.Count -ne ($copies.Count + 1)) { throw '便携包文件清单检查失败。' }
     Write-Output "已生成 $destination。扫描结果：0 个 .cookie、.dpapi 或 .docx 文件。"
 }
 catch {

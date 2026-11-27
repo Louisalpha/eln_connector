@@ -14,6 +14,37 @@ let blocks = {procedureBlocks:[], resultsBlocks:[]};
 const editedDuringAi = new Set();
 let renderedProcedure, renderedResults;
 
+function updateLogStats(summary) {
+  if (!summary || ![summary.total,summary.warnCount,summary.errorCount].every(Number.isSafeInteger)) return;
+  const label = '已记录 ' + summary.total + ' 条 · 告警/错误 ' + (summary.warnCount + summary.errorCount) + ' 条';
+  if ($('logStats').textContent !== label) $('logStats').textContent = label;
+}
+async function exportLogs(scope) {
+  const status = $('logExportStatus');
+  try {
+    const response = await fetch('/api/logs?scope=' + scope,{method:'GET',headers:{'X-Local-Token':token},
+      redirect:'error',credentials:'omit'});
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (!result.ok || result.scope !== scope || typeof result.content !== 'string' ||
+        !/^鹰谷助手日志-(?:全部|告警与错误)-[\dTZ.-]+\.log$/.test(result.fileName)) throw new Error();
+    updateLogStats(result.summary);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([result.content],{type:'text/plain;charset=utf-8'}));
+    try {
+      link.download = result.fileName;
+      document.body.append(link);
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href),0);
+    }
+    status.textContent = '已请求下载' + (scope === 'all' ? '全部日志。' : '告警与错误日志。');
+  } catch { status.textContent = '日志导出失败，请重试。'; }
+}
+$('exportAllLogs').onclick = () => exportLogs('all');
+$('exportWarnLogs').onclick = () => exportLogs('warn');
+
 function message(text, error = false) {
   $('message').textContent = text;
   $('message').dataset.error = String(error);
@@ -28,6 +59,10 @@ async function request(route, body, file, method = 'POST', extraHeaders = {}) {
   const response = await fetch('/api/' + route, { method, headers,
     body: method === 'GET' ? undefined : file || JSON.stringify(body || {}), redirect: 'error', credentials: 'omit' });
   const result = await response.json();
+  const counts = response.headers.get('X-Log-Stats');
+  if (counts) {
+    try { updateLogStats(JSON.parse(counts)); } catch { /* A malformed diagnostics header cannot block the action. */ }
+  } else updateLogStats(result.logSummary);
   if (!response.ok) {
     if (response.status === 409 && result.error === '预览内容已变更，请先核对最新预览后再操作。') {
       previewSynchronized = false;
@@ -122,6 +157,7 @@ function renderPreview(id, html, media) {
   $(id).srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; form-action \'none\'; base-uri \'none\'"><style>body{padding:0 10px;color:#18251f;overflow-wrap:anywhere}img{max-width:100%}</style>' + template.innerHTML;
 }
 function displayDocument(result, preserveEdits = false) {
+  updateLogStats(result.logSummary);
   if (Number.isInteger(result.revision)) {
     currentRevision = result.revision;
     if (result.current && result.bundle) previewSynchronized = true;
@@ -237,7 +273,7 @@ function renderAiEvent(event, chat) {
     displayDocument(event, true);
   }
 }
-async function organizePreview(chat = false) {
+async function organizePreview(chat = false, retry = false) {
   const ai = aiConfig();
   if (!ai.baseUrl) throw new Error('请先在导入页填写本地 AI 地址。');
   const prompt = $('chatInput').value.trim();
@@ -246,6 +282,7 @@ async function organizePreview(chat = false) {
   const body = chat ? {message:prompt, scope:$('chatScope').value, targetBlockIds, ai:{...ai,enabled:true}} :
     {mode:mode() === 'ai' ? 'polish' : 'structure', supplementalNotes:$('supplementalNotes').value.trim(), ai};
   body.edits = currentEdits();
+  if (retry) body.retry = true;
   body.revision = currentRevision;
   aiRunning = true;
   invalidateReport();
@@ -290,6 +327,7 @@ async function organizePreview(chat = false) {
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const event = JSON.parse(buffer.slice(0, newline));
         buffer = buffer.slice(newline + 1);
+        updateLogStats(event.logSummary);
         if (event.type === 'error') { displayDocument(event, true); terminal = true; throw new Error(event.message); }
         if (event.type === 'cancelled' || event.type === 'done') {
           displayDocument(event, true);
@@ -340,7 +378,7 @@ async function organizePreview(chat = false) {
     renderBlockList();
   }
 }
-$('retryAi').onclick = run(() => organizePreview());
+$('retryAi').onclick = run(() => organizePreview(false,true));
 $('sendChat').onclick = run(() => organizePreview(true));
 $('askClassify').onclick = () => { $('chatInput').value = '请检查步骤与结果的归类，并说明哪些区块需要移动。 ' + $('chatInput').value; $('chatInput').focus(); };
 $('askTable').onclick = () => { $('chatInput').value = '请把引用区块中的结构化清单整理为三线表。 ' + $('chatInput').value; $('chatInput').focus(); };

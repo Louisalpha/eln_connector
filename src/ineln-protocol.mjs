@@ -2,6 +2,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { isDeepStrictEqual } from 'node:util';
 import { ACCEPT_LANGUAGE, assertPlugLoginEndpoint, createAuthSession, createCookieSession, DEFAULT_ELN_BASE, validatedOrigin } from './ineln-auth.mjs';
 import { extractReloadEditorHtml, htmlElements, parseHtml, parseExperimentViewResponse } from './ineln-view.mjs';
+import { emitLog, logBusinessCode, logResponseFields } from './runtime-logger.mjs';
 export { parseExperimentViewResponse };
 
 export const MAX_TEMP_DATA_LENGTH = 9.5 * 1024 * 1024;
@@ -31,6 +32,13 @@ const readRoutes = new Set(['site/is-login', 'experiment/view-exp', 'experiment/
   'experiment-list/my', 'experiment-list/book', 'upload/verify-file']);
 const getRoutes = new Set(['site/is-login', 'experiment/reload-module', 'experiment/get-exp-id-by-exp-num']);
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+// Values and dynamic keys from the wire can be document text, session data or file names.
+function responseSummary(value) {
+  if (!isObject(value)) return {};
+  const responseKeys = logResponseFields.filter(key => Object.hasOwn(value,key));
+  const businessCode = logBusinessCode(value.code ?? value.status);
+  return {responseKeys, ...(businessCode !== undefined ? {businessCode} : {})};
+}
 
 export function encodeTempData(value) {
   let json;
@@ -239,7 +247,7 @@ export function safeImageUrl(value) {
 
 // Direct protocol callers can save without the publisher's richer verification callback.
 // Preserve a snapshot while the original is still observable for an ambiguous expired save.
-async function saveRecovery(client, payload) {
+async function saveRecovery(client, payload, onLog) {
   const target = parseExperimentViewResponse(payload);
   const expId = target.base_data.experiment_id;
   async function snapshot() {
@@ -276,19 +284,20 @@ async function saveRecovery(client, payload) {
   const expected = { base_data: comparisonBase({ ...original.base_data, ...target.base_data }), modules: target.modules };
   return async function reconcile() {
     const current = await snapshot();
-    if (isDeepStrictEqual({ base_data: current.base_data, modules: current.modules }, expected) &&
-        hiddenControlsMatch(original.evidence, current.evidence)) return 'saved';
+    const matched = hiddenControlsMatch(original.evidence, current.evidence);
+    emitLog(onLog, matched ? 'info' : 'warn', 'eln.reconcile', {hiddenControlsMatch:matched});
+    if (isDeepStrictEqual({ base_data: current.base_data, modules: current.modules }, expected) && matched) return 'saved';
     if (isDeepStrictEqual(current, original)) return 'unchanged';
     return 'partial';
   };
 }
 
 export function createInElnClient(options = {}) {
-  const { cookieHeader, cookieFilePath, fetchImpl = globalThis.fetch } = options;
+  const { cookieHeader, cookieFilePath, fetchImpl = globalThis.fetch, onLog, rememberSecret } = options;
   const base = validatedOrigin(options.elnBase ?? options.baseUrl ?? options.authSession?.baseUrl ?? process.env.INELN_BASE_URL ?? DEFAULT_ELN_BASE);
   const useAuth = options.authSession || options.credentials || options.account || options.password;
   const session = options.authSession ?? (useAuth ? createAuthSession({ ...options, elnBase: base.href }) :
-    createCookieSession({ baseUrl: base.href, cookieHeader, cookieFilePath }));
+    createCookieSession({ baseUrl: base.href, cookieHeader, cookieFilePath, rememberSecret }));
   if (session.baseUrl && session.baseUrl !== base.href) throw new Error('Unexpected session origin.');
   if (typeof fetchImpl !== 'function') throw new Error('A fetch implementation is required.');
 
@@ -301,8 +310,10 @@ export function createInElnClient(options = {}) {
     if (assertDraftOnlyEndpoint(target) !== route || method !== (getRoutes.has(route) ? 'GET' : 'POST') ||
         (body && (!(body instanceof URLSearchParams || body instanceof FormData) ||
           [...body.keys()].some(key => /^(?:r(?:$|\[)|_method$)/i.test(key))))) throw new Error('Invalid draft route request.');
-    await session.ensureLogin?.();
+    let status;
+    const started = Date.now();
     async function recover() {
+      emitLog(onLog, 'warn', 'eln.renew', {route,status});
       if (!session.renew || renewalUsed) throw new Error('ELN 登录已失效，请重新登录并核对草稿。');
       renewalUsed = true;
       await session.renew();
@@ -321,6 +332,7 @@ export function createInElnClient(options = {}) {
       };
       if (body instanceof URLSearchParams) headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
       let response;
+      emitLog(onLog, 'info', 'eln.request', {route});
       try {
         response = await fetchImpl(target.href, {
           method, redirect: 'manual', headers, signal: AbortSignal.timeout(60000), ...(body === undefined ? {} : { body }),
@@ -329,6 +341,7 @@ export function createInElnClient(options = {}) {
         if (savingDraft) throw new DraftSaveUnconfirmedError();
         throw new Error('inELN request failed. Check the record before retrying a save.');
       }
+      status = Number.isInteger(response?.status) ? response.status : undefined;
       session.ingest(target, response);
       if (response?.status === 302 || (response?.status >= 300 && response?.status < 400 &&
           /\/login-account(?:[?#]|$)/i.test(response.headers?.get?.('location') ?? '')) ||
@@ -353,17 +366,35 @@ export function createInElnClient(options = {}) {
         if (savingDraft) throw new DraftSaveUnconfirmedError();
         throw new Error('Invalid inELN JSON response.');
       }
+      if (onLog) emitLog(onLog, 'info', 'eln.response', {route,status,durationMs:Date.now()-started,...responseSummary(result)});
       const messages = [result?.message, result?.msg, result?.info, result?.error, result?.data, result?.data?.message, result?.data?.msg, result];
       if (String(result?.status) === '302' || messages.some(value => typeof value === 'string' && value.includes('请先登录'))) return recover();
       return session.assertSafeResult(result);
     }
-    return send();
+    try {
+      await session.ensureLogin?.();
+      return await send();
+    } catch (error) {
+      emitLog(onLog, error instanceof DraftSaveUnconfirmedError ? 'warn' : 'error', 'eln.failed',
+        {route,status,durationMs:Date.now()-started});
+      throw error;
+    }
+  }
+
+  async function checkedRequest(route, args, saving, finalDraft = false, expId) {
+    const result = await request(route, args);
+    try { return checkBusiness(result, saving, finalDraft, expId); }
+    catch (error) {
+      if (onLog) emitLog(onLog, error instanceof DraftSaveUnconfirmedError ? 'warn' : 'error', 'eln.failed',
+        {route,...responseSummary(result)});
+      throw error;
+    }
   }
 
   const client = {
     baseUrl: base.href,
     request,
-    requestDraftRoute: (route, args) => request(route, args).then(result => checkBusiness(result, true)),
+    requestDraftRoute: (route, args) => checkedRequest(route, args, true),
     async imageMatches(value, bytes) {
       let reader;
       try {
@@ -405,11 +436,11 @@ export function createInElnClient(options = {}) {
     },
     viewExperiment(expId) {
       const fields = new URLSearchParams({ id: recordId(expId), isPerson: '1' });
-      return request('experiment/view-exp', { body: fields }).then(result => checkBusiness(result, false));
+      return checkedRequest('experiment/view-exp', { body: fields }, false);
     },
     async reloadModule(relayId, forEdit = 0) {
       const query = { relay_id: recordId(relayId), for_edit: recordId(forEdit) };
-      const result = checkBusiness(await request('experiment/reload-module', { method: 'GET', query }), true);
+      const result = await checkedRequest('experiment/reload-module', { method: 'GET', query }, true);
       if (typeof result.data !== 'string') throw new Error('Invalid module HTML response.');
       return { status: result.status, data: result.data, html: result.data };
     },
@@ -421,7 +452,7 @@ export function createInElnClient(options = {}) {
         type: '1', id: recordId(expId), componentId: recordId(componentId), name, class: recordId(position),
       });
       if (componentType !== '') body.set('componentType', String(componentType));
-      return checkBusiness(await request('experiment/add-module', { body }), true);
+      return checkedRequest('experiment/add-module', { body }, true);
     },
     async uploadEditorImage({ bytes, fileName, mimeType = 'image/png' } = {}) {
       if (!(bytes instanceof Uint8Array || bytes instanceof ArrayBuffer) || !bytes.byteLength ||
@@ -431,7 +462,7 @@ export function createInElnClient(options = {}) {
       }
       const body = new FormData();
       body.set('upfile', new Blob([bytes], { type: mimeType }), fileName);
-      const reply = checkBusiness(await request('upload/ue-editor-img-upload', { query: { action: 'uploadimage' }, body }), false);
+      const reply = await checkedRequest('upload/ue-editor-img-upload', { query: { action: 'uploadimage' }, body }, false);
       const image = isObject(reply.data) ? reply.data : reply;
       if (image.state !== undefined && image.state !== 'SUCCESS') throw new Error('Image upload was not acknowledged.');
       const url = safeImageUrl(image.url);
@@ -454,15 +485,15 @@ export function createInElnClient(options = {}) {
       }
       fields.set('module_data[info][encode_type]', 'gzip');
       fields.set('module_data[data]', encodeTempData(moduleData.data));
-      return checkBusiness(await request('experiment/save-module', { body: fields }), true);
+      return checkedRequest('experiment/save-module', { body: fields }, true);
     },
     async saveExperimentDraft(payload, { reconcile } = {}) {
       validateWire(payload);
-      if (session.renew && !reconcile) reconcile = await saveRecovery(client, payload);
+      if (session.renew && !reconcile) reconcile = await saveRecovery(client, payload, onLog);
       const fields = new URLSearchParams({ tempData: encodeTempData(payload) });
       const base = payload.base_data;
-      return request('experiment/save-experiment', { body: fields, reconcile }).then(receipt =>
-        checkDraftAcknowledgement(receipt, base.experiment_id ?? base.exp_id ?? base.expId ?? base.id));
+      return checkedRequest('experiment/save-experiment', { body: fields, reconcile }, true, true,
+        base.experiment_id ?? base.exp_id ?? base.expId ?? base.id);
     },
   };
   return client;

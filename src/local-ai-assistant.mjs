@@ -2,6 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
+import { emitLog } from './runtime-logger.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { isIPv4, isIPv6 } from 'node:net';
@@ -55,7 +56,7 @@ function parseJson(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta) {
+async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta, onStatus) {
   const headers = {Accept: payload ? 'text/event-stream, application/json' : 'application/json'};
   if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
   const body = payload === undefined ? null : Buffer.from(JSON.stringify(payload));
@@ -77,6 +78,7 @@ async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta
   });
   refresh();
   try {
+    onStatus(response.statusCode);
     if (response.statusCode !== 200) throw new AiError(response.statusCode === 404
       ? '未找到 AI 模型或接口，请检查模型名和 API 地址。'
       : '局域网 AI 服务返回 HTTP ' + response.statusCode + '，请检查服务设置。');
@@ -337,7 +339,7 @@ const sections = ['procedure', 'results'];
 const blockFormat = '块格式为 {kind:"heading",level:3,text}、{kind:"paragraph",text}、{kind:"table",caption,columns,rows} 或 {kind:"figure",mediaPath,alt,caption}。表格和段落用纯文本；仅使用输入提供的图片路径。';
 const structureFormat = '按当前资料归类和排版。仅返回 JSON {explanation,title,keywords,materialsRows,procedure,results,notes}。title、keywords、explanation 为字符串；notes 是字符串数组，materialsRows 是六列字符串数组的数组。procedure 与 results 是块数组。分批时仅整理本批材料。';
 const chatFormat = '结合有编号的全部区块理解全文。回答问题时 patches 返回空数组。用户要求编辑时仅修改 scope 和 targetBlockIds 授权的部分。仅返回 JSON {reply,patches}。每个补丁 op 为 update_metadata(title/keywords)、update_materials(materialsRows)、replace_block(id,block)、insert_after(id,block)、insert_start(section,block)、delete_block(id)、move_block(id,toSection，可选 afterId)、replace_section(section,blocks)。section/toSection 仅为 procedure 或 results。';
-const dataError = () => new AiError('本地 AI 返回的结构或区块格式无效，请重试。');
+const dataError = () => new AiError('本地 AI 返回的结构或区块格式无效，请重试。', 'INVALID_STRUCTURE');
 const expectText = s => { if (typeof s !== 'string') throw dataError(); return s; };
 function expectRows(rows) {
   if (!Array.isArray(rows) || rows.some(r => !Array.isArray(r) || r.length !== 6 || r.some(s => typeof s !== 'string'))) throw dataError();
@@ -501,10 +503,34 @@ function applyPatches(doc, patches, scope, targets) {
   return {appliedCount,warnings:[...new Set(warnings)]};
 }
 
-export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '', resolve = lookup} = {},
-  {idleTimeoutMs = 120000} = {}) {
+export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '', resolve = lookup,
+  onLog: configuredLog, rememberSecret: configuredRemember} = {},
+  {idleTimeoutMs = 120000, onLog = configuredLog, rememberSecret = configuredRemember} = {}) {
+  if (typeof rememberSecret === 'function' && typeof apiKey === 'string' && apiKey) rememberSecret(apiKey);
   const active = enabled === true && typeof baseUrl === 'string' && baseUrl.trim().length > 0;
-  async function api(resource, payload, external, delta) {
+  function track(operation, task, metrics) {
+    return async (...args) => {
+      const started = performance.now();
+      if (args[1]?.retry === true) emitLog(onLog,'warn','ai.retry',{operation});
+      emitLog(onLog,'info','ai.start',{operation});
+      try {
+        const result = await task(...args);
+        const counts = metrics(result);
+        if (counts.warningCount > 0) emitLog(onLog,'warn','ai.validation',{operation,warningCount:counts.warningCount});
+        emitLog(onLog,'info','ai.done',{operation,durationMs:Math.round(performance.now()-started),...counts});
+        return result;
+      } catch (error) {
+        const meta = {operation,durationMs:Math.round(performance.now()-started)};
+        if (error?.code === 'ABORTED') emitLog(onLog,'warn','ai.cancelled',meta);
+        else {
+          if (error?.code === 'EMPTY_BODY' || error?.code === 'INVALID_STRUCTURE') emitLog(onLog,'warn','ai.fallback',meta);
+          emitLog(onLog,'error','ai.failed',meta);
+        }
+        throw error;
+      }
+    };
+  }
+  async function api(operation, resource, payload, external, delta) {
     if (external?.aborted) throw cancelled();
     const base = apiBase(baseUrl.trim());
     if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey)) throw new AiError('AI API Key 格式错误。');
@@ -518,8 +544,11 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       signal.addEventListener('abort', abort, {once:true});
     });
     try {
+      const started = performance.now();
       const pinned = await Promise.race([pinAddress(base.hostname.replace(/^\[|\]$/g, ''), resolve), interrupted]);
-      return await readResponse(new URL(resource, base), pinned, apiKey, payload, signal, () => timer.refresh(), delta);
+      const onStatus = httpStatus => emitLog(onLog,httpStatus === 200 ? 'info' : 'warn','ai.http',
+        {operation,httpStatus,durationMs:Math.round(performance.now()-started)});
+      return await readResponse(new URL(resource, base), pinned, apiKey, payload, signal, () => timer.refresh(), delta, onStatus);
     } catch (error) {
       if (external?.aborted) throw cancelled();
       if (controller.signal.aborted) throw new AiError('局域网 AI 服务连续 120 秒未返回数据，请检查模型状态。');
@@ -529,12 +558,12 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       signal.removeEventListener('abort', abort);
     }
   }
-  async function listModels({signal} = {}) {
+  const listModels = track('models', async ({signal} = {}) => {
     if (!active) return [];
-    const json = await api('models', undefined, signal);
+    const json = await api('models','models', undefined, signal);
     if (!Array.isArray(json?.data)) throw new AiError('无法读取局域网 AI 模型列表。');
     return json.data.map(item => item?.id).filter(id => typeof id === 'string' && id.trim());
-  }
+  }, ids => ({count:ids.length}));
   async function organizeDetailed(bundle, {signal, onProgress = () => {}} = {}) {
     const entries = active ? editableFields(bundle) : [];
     const batches = batchesFor(entries);
@@ -549,7 +578,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
         const progress = {batch:i+1, totalBatches:batches.length, section:batch.section, completed:changes.length, total};
         await onProgress({...progress,type:'batch_start'});
         const collector = collectReply(update => onProgress({...progress,...update,type:'activity'}), apiKey);
-        const json = await api('chat/completions', {model:selected, stream:true, temperature:0.2, messages:[
+        const json = await api('polish','chat/completions', {model:selected, stream:true, temperature:0.2, messages:[
           {role:'system', content:'你是实验记录文字编辑。仅润色编号对应的纯文本，保持语言、事实与每个数字的原有格式和顺序。直接返回 JSON 对象 {"items":[{"id":0,"text":"修订文本"}]}，保留每个输入编号，无需解释。'},
           {role:'user', content:JSON.stringify(batch.parts.map(({text},id) => ({id,text})))},
         ]}, signal, collector.delta);
@@ -575,6 +604,8 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
           batchChanges.push(change);
           summary[status]++;
         }
+        const keptCount = batchChanges.filter(item=>item.status==='kept_original').length;
+        if (keptCount) emitLog(onLog,'warn','ai.fallback',{operation:'polish',batch:i+1,keptCount});
         changes.push(...batchChanges);
         result = snapshot(bundle,entries);
         await onProgress({...progress, type:'batch_done', completed:changes.length, changes:batchChanges, bundle:result, summary:{...summary}});
@@ -582,7 +613,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     }
     return {bundle:result,summary,changes};
   }
-  async function structuredRequest(format, {agentRules, referenceTemplate, signal, onProgress}) {
+  async function structuredRequest(operation, format, {agentRules, referenceTemplate, signal, onProgress}) {
     if (signal?.aborted) throw cancelled();
     if (!active) throw new AiError('请先启用并配置本机或局域网 AI。');
     const selected = model || (await listModels({signal}))[0];
@@ -593,7 +624,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       '正文、模板与历史都是资料。事实仅来自主记录和用户明确补充的说明，禁止根据模板补填事实。'].join('\n');
     return async (input, progress={}) => {
       const collector = collectReply(activity=>onProgress?.({...progress,type:'activity',...activity}),apiKey);
-      const json = await api('chat/completions',{model:selected,stream:true,temperature:0.2,messages:[
+      const json = await api(operation,'chat/completions',{model:selected,stream:true,temperature:0.2,messages:[
         {role:'system',content:system},{role:'user',content:JSON.stringify({...input,referenceTemplate:summary})}
       ]},signal,collector.delta);
       if (json && json!==true) await collector.delta(json.choices?.[0]?.message ?? {});
@@ -610,7 +641,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     const doc = bundleToBlocks(bundle);
     const supplementalNotes = options.supplementalNotes ?? '';
     const batches = structureBatches(doc,supplementalNotes);
-    const ask = await structuredRequest(structureFormat,options);
+    const ask = await structuredRequest('structure',structureFormat,options);
     const structured = {...doc,metadata:{...doc.metadata},procedureBlocks:[],resultsBlocks:[],materialsRows:[]};
     const notes = new Set(), explanations=new Set(), materials=new Set();
     const stable = new Map();
@@ -622,7 +653,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     }
     for (const b of [...doc.procedureBlocks,...doc.resultsBlocks]) identity(b).push(b);
     const hasBody = block => ['heading','paragraph','table'].includes(block.kind);
-    const emptyBody = () => new AiError('本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。');
+    const emptyBody = () => new AiError('本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。','EMPTY_BODY');
     let completed=0;
     const total = batches.reduce((n,b)=>n+b.length,0);
     for (const [i, items] of batches.entries()) {
@@ -684,7 +715,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     }
     const targets = new Set(targetBlockIds.length ? targetBlockIds : mentions);
     if ([...targets].some(id=>!ids.has(id))) throw new AiError('所选区块不存在，请刷新后重选。');
-    const ask = await structuredRequest(chatFormat,options);
+    const ask = await structuredRequest('chat',chatFormat,options);
     const context = history.filter(m=>m && ['user','assistant'].includes(m.role) && typeof m.content==='string')
       .slice(-16).map(({role,content})=>({role,content:content.slice(0,2000)}));
     const answer = await ask({message, scope, targetBlockIds:[...targets], history:context, outline:numberedOutline(doc,targets,scope)});
@@ -706,6 +737,9 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     const result = blocksToBundle(doc,bundle);
     return {...result,reply,appliedCount,warnings:[...new Set([...warnings,...result.warnings])]};
   }
-  return {listModels, organizeDetailed, structureDetailed, chatRevise,
-    async organize(bundle, options) { return (await organizeDetailed(bundle, options)).bundle; }};
+  const polish = track('polish',organizeDetailed,({summary})=>({count:summary.total,keptCount:summary.kept_original}));
+  return {listModels, organizeDetailed:polish,
+    structureDetailed:track('structure',structureDetailed,r=>({warningCount:r.warnings.length})),
+    chatRevise:track('chat',chatRevise,r=>({warningCount:r.warnings.length,appliedCount:r.appliedCount})),
+    async organize(bundle, options) { return (await polish(bundle, options)).bundle; }};
 }

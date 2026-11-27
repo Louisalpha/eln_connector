@@ -15,7 +15,7 @@ export { createZipBuffer, inspectZipBuffer };
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 const launcherName = '鹰谷实验记录助手.exe';
 const manifest = new Set([...PORTABLE_SOURCES, launcherName, '启动鹰谷实验记录助手.bat', 'runtime/node.exe']);
-const expectedCount = 23;
+const expectedCount = 24;
 const expectedDirs = new Set([...manifest].map(name => path.posix.dirname(name)));
 const statIfPresent = filename => lstatSync(filename, {throwIfNoEntry:false});
 const sha256Of = buffer => createHash('sha256').update(buffer).digest('hex');
@@ -67,14 +67,14 @@ function portableFiles(portableDir) {
     }
   }
   walk('');
-  if (manifest.size !== expectedCount || found.length !== expectedCount) throw new Error('便携包文件清单不完整，应为 23 个文件。');
+  if (manifest.size !== expectedCount || found.length !== expectedCount) throw new Error('便携包文件清单不完整，应为 ' + expectedCount + ' 个文件。');
   return found.sort();
 }
 
 function verifyArchive(bytes, portableDir) {
   const remaining = new Set(portableFiles(portableDir).map(relative => PORTABLE_FOLDER + '/' + relative));
   const entries = inspectZipBuffer(bytes);
-  if (entries.length !== expectedCount) throw new Error('ZIP 条目数应为 23。');
+  if (entries.length !== expectedCount) throw new Error('ZIP 条目数应为 ' + expectedCount + '。');
   for (const entry of entries) {
     if (!remaining.delete(entry.name) || !(entry.flags & 0x0800)) throw new Error('ZIP 条目路径或 UTF-8 标记校验失败。');
     const source = readFileSync(path.join(portableDir,entry.name.slice(PORTABLE_FOLDER.length + 1)));

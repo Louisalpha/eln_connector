@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import http from 'node:http';
 import path from 'node:path';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, rmdir } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { openWorkbench, startGuiServer } from '../src/local-gui-server.mjs';
@@ -25,7 +25,7 @@ async function gui(t, options = {}) {
   const app = await startGuiServer({ workRoot, store, localAppData:null, ...options });
   t.after(async () => {
     try { await app.close(); assert.deepEqual(await readdir(workRoot), []); }
-    finally { await rm(workRoot, { recursive:true, force:true }); }
+    finally { await rmdir(workRoot); }
   });
   const { origin, searchParams } = new URL(app.url);
   const headers = { 'x-local-token': searchParams.get('token'), origin };
@@ -402,7 +402,12 @@ test('an empty model structure leaves the source visible; checking it is read-on
 
 test('agent rules use token-bound GET and an explicit per-user override, with independent in-memory changes', async t => {
   const localAppData = await mkdtemp(path.join(testDirectory,'.test-rules-'));
-  t.after(() => rm(localAppData,{recursive:true,force:true}));
+  t.after(async () => {
+    const settings = path.join(localAppData,'InELNAssistant');
+    await rm(path.join(settings,'agent-override.md'),{force:true});
+    await rmdir(settings).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(localAppData);
+  });
   const a = await gui(t,{localAppData});
   const get = (app,headers = app.headers) => fetch(app.origin+'/api/agent-rules',{headers});
   assert.equal((await get(a,{})).status,403);
@@ -614,4 +619,68 @@ test('NDJSON exposes completed batches before finishing, cancels a busy run, and
   assert.equal((await again.next()).value.type,'done');
   assert.equal((await again.next()).done,true);
   assert.deepEqual(await ok('organize/cancel'),{cancelled:false});
+});
+
+test('log export also responds during a blocked draft publication and never repeats rejected paths or file names', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const {ok,api,origin,headers} = await gui(t,{
+    sessionFactory:() => ({login:async()=>({authenticated:true})}),
+    async publish({onLog,rememberSecret}) {
+      assert.equal(typeof onLog,'function');
+      assert.equal(typeof rememberSecret,'function');
+      entered.resolve();
+      await release.promise;
+      return {verified:true};
+    },
+  });
+  const privateName = 'UNPUBLISHED_SECRET_PROTEIN_XYZ';
+  await ok('import',Buffer.from('虚构纸卡内容'),'纸卡'+privateName+'.txt');
+  await ok('attachment',Buffer.from('sample bytes'),'note.'+privateName);
+  assert.equal((await api(privateName+'?file='+privateName)).status,404);
+  const publish = ok('publish',{...edit,credentials});
+  try {
+    await Promise.race([entered.promise,publish.then(()=>assert.fail('publication did not enter the hold'))]);
+    for (const scope of ['all','warn']) {
+      const response = await fetch(origin+'/api/logs?scope='+scope,{headers,signal:AbortSignal.timeout(2000)});
+      assert.equal(response.status,200);
+      const data = await response.json();
+      assert.ok(data.summary.warnCount > 0);
+      assert.match(data.content,/\[gui\.reject\]/);
+      assert.ok(!data.content.includes(privateName));
+      if (scope === 'all') {
+        assert.match(data.content,/\[gui\.attachment\].*"extension":"other"/);
+        assert.match(data.content,/\[gui\.import\]/);
+      }
+    }
+  } finally {
+    release.resolve();
+    await publish;
+  }
+});
+
+test('a lost streaming client records an error immediately while the AI operation is still unwinding', {timeout:5000}, async t => {
+  const aborted = Promise.withResolvers(), release = Promise.withResolvers();
+  const {ok,origin,headers} = await gui(t,{aiFactory:() => ({
+    async organizeDetailed(bundle,{signal,onProgress}) {
+      signal.addEventListener('abort',aborted.resolve,{once:true});
+      await onProgress({type:'batch_start'});
+      await release.promise;
+      return {bundle};
+    },
+  })});
+  await ok('import-text',{text:'纸卡试写。'});
+  const request = http.request(origin+'/api/organize-stream',{method:'POST',agent:false,
+    headers:{...headers,'content-type':'application/json'}});
+  try {
+    const connected = once(request,'response');
+    request.end('{}');
+    const [response] = await connected;
+    await once(response,'data');
+    response.destroy();
+    await aborted.promise;
+    const logs = await (await fetch(origin+'/api/logs?scope=warn',{headers})).json();
+    assert.equal(logs.summary.errorCount,1);
+    assert.match(logs.content,/\[ERROR\] \[gui\.stream_error\]/);
+    assert.doesNotMatch(logs.content,/纸卡试写/);
+  } finally { request.destroy(); release.resolve(); }
 });

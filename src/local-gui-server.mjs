@@ -2,8 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
-import { createWriteStream } from 'node:fs';
+import { mkdir, mkdtemp, open, readFile, rename, rm, rmdir, unlink, utimes, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { Transform } from 'node:stream';
@@ -18,6 +17,7 @@ import { AuthError, createAuthSession } from './ineln-auth.mjs';
 import { createInElnClient } from './ineln-protocol.mjs';
 import { PublicationError, publishDocxHeadless } from './ineln-headless-publisher.mjs';
 import { listTargets } from './ineln-targets-attachments.mjs';
+import { createRuntimeLogger, emitLog, logExtension, logRoute } from './runtime-logger.mjs';
 
 const uiDir = fileURLToPath(new URL('../ui/', import.meta.url));
 const defaultRulesFile = new URL('../prompts/agent.md', import.meta.url);
@@ -113,18 +113,28 @@ function targetOptions(target) {
 }
 
 export async function startGuiServer({
-  workRoot = fileURLToPath(new URL('..', import.meta.url)), store = createCredentialStore(), aiFactory = createLocalAiAssistant,
+  workRoot = fileURLToPath(new URL('..', import.meta.url)), store, aiFactory = createLocalAiAssistant,
   localAppData = process.env.LOCALAPPDATA,
   sessionFactory = createAuthSession, publish = publishDocxHeadless, targets = listTargets, connection = {},
 } = {}) {
   const secret = randomBytes(32).toString('hex');
   const expected = Buffer.from(secret);
+  const logger = createRuntimeLogger({appVersion:'1.0.1'});
+  const hooks = {onLog:logger.onLog, rememberSecret:logger.rememberSecret};
+  logger.rememberSecret(secret);
+  store ??= createCredentialStore(hooks);
+  connection = {...connection, ...hooks};
   let origin, directory, current, selection, pending, testedConnection, aiController, busy = false;
   let aiFinished;
   let template = null, customRules, rulesLoaded;
   const overridePath = localAppData && path.join(localAppData, 'InELNAssistant', 'agent-override.md');
   const defaultRules = await readFile(defaultRulesFile, 'utf8');
   const attachments = new Map();
+  const staged = new Set();
+  function assistantFor(config) {
+    logger.rememberSecret(config?.apiKey);
+    return aiFactory({...config,...hooks});
+  }
   async function rulesState() {
     if (!rulesLoaded) rulesLoaded = (async () => {
       if (!overridePath) return;
@@ -160,9 +170,10 @@ export async function startGuiServer({
     return blocks;
   }
   function state(blocks) {
-    if (!current) return {current:false, template};
+    const logSummary = logger.summary();
+    if (!current) return {current:false, template, logSummary};
     blocks ??= previewBlocks(current.bundle);
-    return {current:true, name:current.name, revision:current.revision, sourceId:current.sourceId,
+    return {current:true, name:current.name, revision:current.revision, sourceId:current.sourceId, logSummary,
       bundle:current.bundle, blocks, canUndo:current.undo.length > 0,
       history:current.history, template, attachments:[...attachments].map(([id, file]) => ({id,name:path.basename(file)}))};
   }
@@ -196,18 +207,39 @@ export async function startGuiServer({
     const id = randomUUID();
     const folder = path.join(directory, id);
     await mkdir(folder);
-    return {id, folder, filename:path.join(folder, name)};
+    const filename = path.join(folder, name);
+    let handle;
+    try { handle = await open(filename,'wx',0o600); }
+    catch (error) {
+      await rmdir(folder).catch(cleanup => { if (cleanup.code !== 'ENOTEMPTY') throw cleanup; });
+      throw error;
+    }
+    staged.add(filename);
+    return {id, filename, handle};
   }
-  async function replaceSource(bundle, filename, name) {
+  async function discardStaged(filename) {
+    if (!staged.has(filename)) return;
+    await unlink(filename).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(path.dirname(filename)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    staged.delete(filename);
+  }
+  function importLog(name, bytes, bundle, blockCount) {
+    const warningCount = bundle.auditNotes.length;
+    emitLog(logger.onLog,warningCount ? 'warn' : 'info','gui.import',{
+      extension:path.extname(name).toLowerCase(),bytes,blockCount,attachmentCount:attachments.size,imageCount:bundle.media.length,warningCount,
+    });
+  }
+  async function replaceSource(bundle, filename, name, bytes) {
     const blocks = previewBlocks(bundle);
     const previous = [current?.filename, ...attachments.values()].filter(Boolean);
     current = {bundle, filename, name, sourceId:randomUUID(), revision:(current?.revision ?? 0) + 1, history:[], undo:[]};
     selection = pending = null;
     attachments.clear();
     for (const file of previous) {
-      try { await rm(path.dirname(file), { recursive: true, force: true }); }
+      try { await discardStaged(file); }
       catch { /* A locked old staging folder will be retried when the session closes. */ }
     }
+    importLog(name,bytes,bundle,blocks.procedureBlocks.length + blocks.resultsBlocks.length);
     return state(blocks);
   }
   async function importText(body) {
@@ -215,15 +247,15 @@ export async function startGuiServer({
     const name = safeFileName(body.fileName ?? '实验流水账.txt');
     if (!/\.(?:md|txt)$/i.test(name)) deny('粘贴记录的文件名应为 .txt 或 .md。');
     const bundle = compileTextBuffer(body.text, {fileName:name});
-    const {folder,filename} = await stage(name);
-    try { await writeFile(filename, body.text, {flag:'wx',mode:0o600}); }
-    catch (error) { await rm(folder,{recursive:true,force:true}); throw error; }
-    return replaceSource(bundle, filename, name);
+    const {filename,handle} = await stage(name);
+    try { await handle.writeFile(body.text).finally(() => handle.close()); }
+    catch (error) { await discardStaged(filename); throw error; }
+    return replaceSource(bundle, filename, name, Buffer.byteLength(body.text));
   }
   async function receiveFile(req, kind) {
     const name = uploadName(req);
     if (kind !== 'attachment' && !/\.(?:docx|pdf|txt|md)$/i.test(name)) deny('请选择 Word、PDF、TXT 或 Markdown 文件。');
-    const {id, folder, filename} = await stage(name);
+    const {id, filename, handle} = await stage(name);
     let size = 0;
     const limit = kind === 'attachment' ? 512 * MiB : 256 * MiB;
     try {
@@ -231,13 +263,16 @@ export async function startGuiServer({
         size += chunk.length;
         callback(size > limit ? new GuiError('文件超过单次导入限制。', 413) : null, chunk);
       } });
-      await pipeline(req, limiter, createWriteStream(filename, { flags: 'wx', mode: 0o600 }));
+      await pipeline(req, limiter, handle.createWriteStream());
       const stamp = Number(req.headers['x-last-modified']);
       if (stamp > 0 && Number.isFinite(stamp)) {
         await utimes(filename, new Date(), new Date(stamp));
       }
       if (kind === 'attachment') {
         attachments.set(id, filename);
+        const ext = path.extname(name).toLowerCase();
+        emitLog(logger.onLog,'info','gui.attachment',{extension:logExtension(ext),
+          bytes:size,attachmentCount:attachments.size});
         return { id, name, size };
       }
       const bundle = compileRecord(await readFile(filename), name);
@@ -247,12 +282,13 @@ export async function startGuiServer({
         const summary = extractTemplateSummary(bundle, name);
         template = {name, summary, headingCount:blocks.filter(b => b.kind === 'heading').length,
           tableCount:blocks.filter(b => b.kind === 'table').length};
-        await rm(folder, { recursive:true, force:true });
+        await discardStaged(filename);
+        importLog(name,size,bundle,blocks.length);
         return template;
       }
-      return await replaceSource(bundle, filename, name);
+      return await replaceSource(bundle, filename, name, size);
     } catch (error) {
-      await rm(folder, { recursive: true, force: true });
+      await discardStaged(filename);
       if (error instanceof GuiError) throw error;
       deny(kind === 'attachment' ? '无法读取附件。' : '无法导入文档，请确认格式有效且未加密。');
     }
@@ -316,9 +352,10 @@ export async function startGuiServer({
     return {...state(),warnings:result.warnings};
   }
   async function streamAi(body, res, chat) {
+    const started = performance.now();
     const controller = new AbortController();
     const {signal} = controller;
-    const assistant = aiFactory(body.ai);
+    const assistant = assistantFor(body.ai);
     const structure = !chat && body.mode === 'structure';
     const message = typeof body.message === 'string' && body.message.trim();
     const scope = body.scope ?? 'all';
@@ -332,7 +369,16 @@ export async function startGuiServer({
     aiController = controller;
     const completion = Promise.withResolvers();
     aiFinished = completion.promise;
-    const disconnect = () => controller.abort();
+    let disconnected = false;
+    const streamLog = (level,event) => emitLog(logger.onLog, level,event,{
+      route:chat ? '/api/ai/chat-stream' : '/api/organize-stream',status:200,
+      durationMs:Math.round(performance.now()-started),revision:current.revision,
+    });
+    const disconnect = () => {
+      disconnected = true;
+      streamLog('error','gui.stream_error');
+      controller.abort();
+    };
     res.once('close', disconnect);
     res.writeHead(200, {'Content-Type':'application/x-ndjson; charset=utf-8'});
     res.flushHeaders();
@@ -348,11 +394,11 @@ export async function startGuiServer({
         commit(event.bundle);
         event = {...event, revision:current.revision};
       }
-      if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', {signal});
+      if (!res.write(JSON.stringify({...event,logSummary:logger.summary()}) + '\n')) await once(res, 'drain', {signal});
     }
     let terminal;
     try {
-      const options = {...context, signal, onProgress:send};
+      const options = {...context, signal, onProgress:send, retry:body.retry === true};
       let result;
       if (chat) result = await assistant.chatRevise(current.bundle, {...options,history:current.history,message,scope,targetBlockIds:ids});
       else if (structure) result = await assistant.structureDetailed(current.bundle, {...options,supplementalNotes:body.supplementalNotes ?? ''});
@@ -376,7 +422,13 @@ export async function startGuiServer({
       aiFinished = undefined;
       completion.resolve();
       res.off('close', disconnect);
-      if (!res.destroyed) res.end(JSON.stringify(terminal.type === 'done' ? terminal : {...terminal,...state()}) + '\n');
+      if (!disconnected) {
+        if (terminal.type === 'error') streamLog('error','gui.stream_error');
+        else if (terminal.type === 'cancelled') streamLog('warn','gui.stream_cancel');
+        else streamLog('info','gui.request');
+      }
+      if (!res.destroyed) res.end(JSON.stringify(terminal.type === 'done' ?
+        {...terminal,logSummary:logger.summary()} : {...terminal,...state()}) + '\n');
     }
   }
   async function action(route, req, res) {
@@ -392,7 +444,7 @@ export async function startGuiServer({
     if (route === '/api/attachment/remove') {
       const filename = attachments.get(body.id);
       if (!filename) deny('本地附件选择已失效。');
-      await rm(filename, {force:true});
+      await discardStaged(filename);
       attachments.delete(body.id);
       pending = selection = null;
       return {removed:true};
@@ -401,6 +453,7 @@ export async function startGuiServer({
     if (route === '/api/credentials/status') return { saved: await store.has() };
     if (route === '/api/credentials/save') {
       const value = credentials(body);
+      logger.rememberSecret(value.password);
       const previous = await store.load();
       if (previous?.mfaKey && previous.account === value.account) value.mfaKey = previous.mfaKey;
       await store.save(value);
@@ -412,7 +465,7 @@ export async function startGuiServer({
       selection = pending = testedConnection = null;
       return { saved: false };
     }
-    if (route === '/api/models') return { models: await aiFactory(body.ai).listModels() };
+    if (route === '/api/models') return { models: await assistantFor(body.ai).listModels() };
     if (!current && !['/api/auth/test','/api/mfa','/api/mfa/resend'].includes(route)) deny('请先导入实验记录。');
     if (['/api/publish','/api/blocks/move','/api/bundle/undo','/api/organize-stream','/api/ai/chat-stream'].includes(route)) checkRevision(body.revision);
     if (route === '/api/organize-stream' || route === '/api/ai/chat-stream') return streamAi(body, res, route === '/api/ai/chat-stream');
@@ -426,7 +479,7 @@ export async function startGuiServer({
       return state();
     }
     if (route === '/api/organize') {
-      const bundle = await aiFactory(body.ai).organize(current.bundle);
+      const bundle = await assistantFor(body.ai).organize(current.bundle);
       if (!isDeepStrictEqual(current.bundle,bundle)) { remember(); setBundle(bundle); }
       selection = pending = null;
       return { bundle: current.bundle };
@@ -435,6 +488,7 @@ export async function startGuiServer({
       const resend = route.endsWith('/resend');
       if (!pending || (!resend && !/^\d{4}$/.test(body.code))) deny('请输入本次登录的四位邮箱验证码。');
       const job = pending;
+      logger.rememberSecret(body.code);
       if (resend) job.challenge = {};
       const challenge = await login(job.shared.authSession, { mfaCodeInfo: { ...job.challenge.codeInfo, code: body.code } }, resend);
       if (challenge) { job.challenge = challenge; return publicChallenge(challenge); }
@@ -446,6 +500,7 @@ export async function startGuiServer({
     pending = null;
     if (body.cookieHeader != null && typeof body.cookieHeader !== 'string') deny('Cookie 格式无效。');
     const cookie = body.cookieHeader?.trim();
+    logger.rememberSecret(cookie);
     if (cookie && body.credentials) deny('请在浏览器 Cookie 与账号密码中选择一种登录方式。');
     const prior = selection;
     selection = null;
@@ -476,24 +531,46 @@ export async function startGuiServer({
     const saved = useStore ? await store.load() : null;
     const value = useStore ? saved : credentials(body.credentials);
     if (!value) deny('请输入账号与密码，或先保存本机凭据。');
+    logger.rememberSecret(value.password);
+    logger.rememberSecret(value.mfaKey);
     const session = sessionFactory({ ...connection, credentials: value,
-      onMfaKey: async mfaKey => { if (useStore) await store.save({ ...value, mfaKey }); } });
+      onMfaKey: async mfaKey => { logger.rememberSecret(mfaKey); if (useStore) await store.save({ ...value, mfaKey }); } });
     job.shared = {...connection,authSession:session};
     const challenge = await login(session);
     if (challenge) { pending = { ...job, challenge }; return publicChallenge(challenge); }
     return finish(job);
   }
   const server = http.createServer(async (req, res) => {
+    const started = performance.now();
+    let route = 'unknown';
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', csp);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
-    const json = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data)); };
+    function logRequest(level, event, status) {
+      emitLog(logger.onLog,level,event,{route,status,durationMs:Math.round(performance.now()-started),revision:current?.revision});
+    }
+    function json(status, data) {
+      if (status < 400 && !(req.method === 'GET' && ['/api/workbench','/api/logs'].includes(route))) {
+        logRequest('info','gui.request',status);
+      }
+      const counts = logger.summary();
+      if (data.logSummary) data.logSummary = counts;
+      const headers = {'Content-Type':'application/json; charset=utf-8'};
+      // Unauthenticated callers must not learn anything about the running session.
+      if (sameToken(req.headers['x-local-token'],expected) && req.headers.host === origin.slice(7) &&
+          (req.headers.origin === undefined || req.headers.origin === origin)) {
+        headers['X-Log-Stats'] = JSON.stringify({total:counts.total,warnCount:counts.warnCount,errorCount:counts.errorCount});
+      }
+      res.writeHead(status,headers);
+      res.end(JSON.stringify(data));
+    }
     try {
       if (req.headers.host !== origin.slice(7) || (req.headers.origin !== undefined && req.headers.origin !== origin)) deny('仅接受本机工作台请求。', 403);
       if (!/^\/(?!\/)/.test(req.url)) deny('请求路径无效。', 404);
       const url = new URL(req.url, origin);
+      route = logRoute(url.pathname);
       const asset = assets.get(url.pathname);
       if (req.method === 'GET' && asset) {
         if (url.pathname === '/' && !sameToken(url.searchParams.get('token'), expected)) deny('启动令牌无效，请重新打开助手。', 403);
@@ -502,8 +579,16 @@ export async function startGuiServer({
         return res.end(source);
       }
       if (!url.pathname.startsWith('/api/')) deny('请求路径无效。', 404);
-      if (req.method === 'GET' && ['/api/agent-rules','/api/workbench'].includes(url.pathname)) {
+      if (req.method === 'GET' && ['/api/agent-rules','/api/workbench','/api/logs'].includes(url.pathname)) {
         if (!sameToken(req.headers['x-local-token'], expected)) deny('本机令牌无效。',403);
+        if (url.pathname === '/api/logs') {
+          const scope = url.searchParams.get('scope') ?? 'all';
+          if (!['all','warn'].includes(scope) || url.searchParams.size > (url.searchParams.has('scope') ? 1 : 0))
+            deny('日志范围仅支持 all 或 warn。',400);
+          const timestamp = new Date().toISOString().replace(/[:.]/g,'-');
+          const fileName = '鹰谷助手日志-' + (scope === 'all' ? '全部-' : '告警与错误-') + timestamp + '.log';
+          return json(200,{ok:true,scope,fileName,summary:logger.summary(),content:logger.exportText(scope)});
+        }
         if (url.pathname === '/api/workbench' && req.headers['x-wait-for-ai'] === '1') await aiFinished;
         return json(200,url.pathname === '/api/agent-rules' ? await rulesState() : state());
       }
@@ -524,24 +609,28 @@ export async function startGuiServer({
       }
       finally { busy = false; }
     } catch (error) {
-      const route = req.url.split('?')[0];
       const fallback = route === '/api/publish' || route === '/api/mfa'
         ? publishFailure(error)
         : route.startsWith('/api/credentials/') ? '无法访问当前 Windows 用户的加密凭据。'
         : ['/api/models', '/api/organize'].includes(route) ? '本地 AI 请求失败，请检查私网地址、模型设置和返回格式。' : '本机操作失败。';
-      if (!res.headersSent && !res.destroyed) json(error instanceof AuthError ? 401 : error instanceof GuiError ? error.status : 400,
+      const status = error instanceof AuthError ? 401 : error instanceof GuiError ? error.status : 400;
+      const rejected = status < 500 && (error instanceof GuiError || error instanceof AuthError);
+      logRequest(rejected ? 'warn' : 'error',rejected ? 'gui.reject' : 'gui.failure',status);
+      if (!res.headersSent && !res.destroyed) json(status,
         {error:error instanceof GuiError || error instanceof AuthError || error instanceof AiError ? error.message : fallback});
     }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const port = server.address().port;
   origin = 'http://127.0.0.1:' + port;
+  emitLog(logger.onLog,'info','gui.start');
   return {
     ready: true, url: origin + '/?token=' + secret, port,
     async close() {
       aiController?.abort();
       await new Promise(resolve => server.close(resolve));
-      if (directory) await rm(directory, { recursive: true, force: true });
+      for (const filename of staged) await discardStaged(filename);
+      if (directory) { await rmdir(directory); directory = undefined; }
       current = selection = pending = testedConnection = null;
       attachments.clear();
     },

@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCredentialStore, defaultCredentialPath } from '../src/credential-store.mjs';
 import { AiError, createLocalAiAssistant, isPrivateAiAddress } from '../src/local-ai-assistant.mjs';
+import { createRuntimeLogger } from '../src/runtime-logger.mjs';
 
 async function workDir(t) {
   const testDirectory = fileURLToPath(new URL('.', import.meta.url));
   const dir = await mkdtemp(path.join(testDirectory, '.dpapi-fixture-'));
-  t.after(() => rm(dir, {recursive: true, force: true}));
+  t.after(async () => {
+    const inner = path.join(dir, 'inner');
+    await rm(path.join(inner,'credentials.dpapi.json'), {force:true});
+    await rm(path.join(dir,'credentials.dpapi.json'), {force:true});
+    await rmdir(inner).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(dir);
+  });
   return dir;
 }
 
@@ -106,6 +113,59 @@ test('AI in offline mode skips all model calls and ignores incomplete settings',
     assert.deepEqual(await ai.listModels(), []);
   }
   assert.equal(resolved, 0);
+});
+
+test('AI logs expose stage metrics and HTTP failures without model names, source text, prompts, replies or credentials', async t => {
+  const marker = 'UNPUBLISHED_SECRET_PROTEIN_XYZ';
+  const apiKey = 'sk-fake-key-777';
+  const secretModel = 'paper-model-private-name';
+  const modelReply = 'private-paper-model-reply';
+  const privatePrompt = 'private-paper-question';
+  let unhealthy = false;
+  const port = await listen(t, async (req, res) => {
+    const body = [];
+    for await (const piece of req) body.push(piece);
+    res.setHeader('Content-Type','application/json');
+    if (unhealthy) { res.writeHead(503); res.end(JSON.stringify({error:marker})); return; }
+    if (req.method === 'GET') { res.end(JSON.stringify({data:[{id:secretModel}]})); return; }
+    const input = JSON.parse(JSON.parse(Buffer.concat(body)).messages.at(-1).content);
+    let answer;
+    if (Array.isArray(input)) answer = {texts:[marker+' 5 cm']};
+    else if (input.items) answer = {procedure:[],results:[]};
+    else answer = {reply:modelReply,patches:[{op:'delete_block',id:'R999'}]};
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}));
+  });
+  const logs = createRuntimeLogger();
+  const seen = [], secrets = [];
+  const ai = createLocalAiAssistant({baseUrl:'http://127.0.0.1:'+port,apiKey,model:secretModel,
+    rememberSecret(value) { secrets.push(value); logs.rememberSecret(value); },
+    onLog(...args) { seen.push(args); logs.onLog(...args); }});
+  assert.deepEqual(await ai.listModels(),[secretModel]);
+  const source = {metadata:{},procedureHtml:'<p>'+marker+' 5 mm</p>',resultsHtml:'',materialsRows:[],media:[],auditNotes:[]};
+  const polished = await ai.organizeDetailed(source,{retry:true});
+  assert.equal(polished.summary.kept_original,1);
+  await assert.rejects(ai.structureDetailed(source), /保留原稿/);
+  const chat = await ai.chatRevise(source,{message:privatePrompt+'?'});
+  assert.equal(chat.reply,modelReply);
+  const ignored = await ai.chatRevise(source,{message:'请修改 @P1 '+privatePrompt});
+  assert.equal(ignored.appliedCount,0);
+  unhealthy = true;
+  await assert.rejects(ai.listModels(),/503/);
+  assert.deepEqual(secrets,[apiKey]);
+  const all = logs.entries();
+  for (const op of ['models','polish','structure','chat']) assert.ok(all.some(e=>e.event === 'ai.start' && e.meta.operation === op));
+  assert.ok(all.some(e=>e.event === 'ai.done' && e.meta.operation === 'models' && e.meta.count === 1));
+  assert.ok(all.some(e=>e.event === 'ai.done' && e.meta.operation === 'chat' && e.meta.appliedCount === 0));
+  assert.ok(all.some(e=>e.event === 'ai.http' && e.meta.httpStatus === 200 && e.meta.durationMs >= 0));
+  const diagnostics = logs.entries('warn');
+  assert.ok(diagnostics.some(e=>e.event === 'ai.http' && e.meta.httpStatus === 503));
+  assert.ok(diagnostics.some(e=>e.event === 'ai.retry' && e.level === 'warn'));
+  assert.ok(diagnostics.some(e=>e.event === 'ai.fallback' && e.meta.keptCount === 1));
+  assert.ok(diagnostics.some(e=>e.event === 'ai.validation' && e.meta.warningCount > 0));
+  assert.ok(diagnostics.some(e=>e.event === 'ai.failed' && e.meta.operation === 'structure'));
+  for (const value of [marker,apiKey,modelReply,privatePrompt,secretModel,'5 mm','5 cm','127.0.0.1']) {
+    for (const output of [JSON.stringify(seen),logs.exportText('all'),logs.exportText('warn')]) assert.ok(!output.includes(value));
+  }
 });
 
 test('AI validates raw host spelling before DNS and restricts every DNS answer', async () => {

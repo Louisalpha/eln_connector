@@ -11,7 +11,14 @@
       <button data-step="1" aria-current="step"><b>1</b>导入记录</button>
       <button data-step="2" disabled><b>2</b>预览与编辑</button>
       <button data-step="3"><b>3</b>上传草稿</button>
-    </nav><p class="file-label">当前文档</p><p id="filename">尚未导入</p></aside>
+    </nav><p class="file-label">当前文档</p><p id="filename">尚未导入</p>
+      <section class="log-export" aria-labelledby="logHeading">
+        <h2 id="logHeading">运行日志</h2><p id="logStats">正在读取日志计数…</p>
+        <button type="button" id="exportAllLogs">导出全部日志</button>
+        <button type="button" id="exportWarnLogs">导出告警与错误</button>
+        <p id="logExportStatus" role="status"></p>
+      </section>
+    </aside>
     <main>
       <p id="message" role="status" aria-live="polite"></p>
       <section id="step1">

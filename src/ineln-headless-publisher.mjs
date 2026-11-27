@@ -9,6 +9,7 @@ import { createAuthSession, MfaRequiredError } from './ineln-auth.mjs';
 import { prepareAttachments, resolveExperiment, uploadAttachment } from './ineln-targets-attachments.mjs';
 import { checkDraftAcknowledgement, comparisonBase, comparisonEvidence, completeBaseControls, createInElnClient, decodeTempData, DraftSaveUnconfirmedError, hiddenControlsMatch, isObject, MAX_UPLOADED_IMAGE_URL_BYTES, parseExperimentViewResponse, preflightTempData, recordId, safeImageUrl } from './ineln-protocol.mjs';
 import { associationFields, extractReloadEditorHtml, htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
+import { emitLog } from './runtime-logger.mjs';
 
 const targets = [
   { role: 'materials', componentId: 13, type: 'define_data', name: 'Materials & Instruments' },
@@ -350,12 +351,20 @@ async function verifyDraft(client, read, before, payload, expectedHtml, rows, ex
 
 export async function publishDocxHeadless(options = {}) {
   const state = {writing:false};
-  try { return await publish(options, state); }
+  const started = Date.now();
+  emitLog(options.onLog, 'info', 'publish.start');
+  try {
+    const report = await publish(options, state);
+    emitLog(options.onLog, 'info', 'publish.done', {durationMs:Date.now()-started, verified:report.verified === true});
+    return report;
+  }
   catch (error) {
     if (error instanceof MfaRequiredError) {
-      if (state.writing) fail('写入过程中需要再次验证。请核对当前页和附件后继续。');
-      return error.challenge;
+      if (!state.writing) return error.challenge;
+      emitLog(options.onLog, 'error', 'publish.failed', {durationMs:Date.now()-started});
+      fail('写入过程中需要再次验证。请核对当前页和附件后继续。');
     }
+    emitLog(options.onLog, 'error', 'publish.failed', {durationMs:Date.now()-started});
     throw error;
   }
 }
@@ -486,6 +495,18 @@ async function publish(options, state) {
     return true;
   });
   const beforeEditors = authSession && await reloadEditors(client, roles);
+  if (attachmentsSkipped.length) emitLog(options.onLog, 'warn', 'publish.skipped', {count:attachmentsSkipped.length});
+  async function verify(readDraft, files, reloaded) {
+    const started = Date.now();
+    let verified = false;
+    try {
+      const result = await verifyDraft(client, readDraft, draft, payload, html, rows, files, reloaded);
+      verified = true;
+      return result;
+    } finally {
+      emitLog(options.onLog, verified ? 'info' : 'error', 'publish.readback', {verified,durationMs:Date.now()-started});
+    }
+  }
   async function reconcile() {
     if (!beforeEditors) fail('Original draft contents are unavailable for comparison.');
     const current = await read();
@@ -502,10 +523,11 @@ async function publish(options, state) {
       if (actualRoles.get(role).editorHtml !== reloaded[role]) fail('Editor view and reload disagree.');
     }
     const comparable = { ...current, base_data: comparisonBase(current.base_data) };
-    if (isDeepStrictEqual(comparable.base_data, comparisonBase(payload.base_data)) && isDeepStrictEqual(reloaded, html) &&
-        hiddenControlsMatch(evidence.get(draft), evidence.get(current))) {
+    const hiddenMatch = hiddenControlsMatch(evidence.get(draft), evidence.get(current));
+    emitLog(options.onLog, hiddenMatch ? 'info' : 'warn', 'eln.reconcile', {hiddenControlsMatch:hiddenMatch});
+    if (isDeepStrictEqual(comparable.base_data, comparisonBase(payload.base_data)) && isDeepStrictEqual(reloaded, html) && hiddenMatch) {
       try {
-        await verifyDraft(client, () => current, draft, payload, html, rows, originalFiles, reloaded);
+        await verify(() => current, originalFiles, reloaded);
         return 'saved';
       } catch (error) { if (!(error instanceof PublicationError)) throw error; }
     }
@@ -524,12 +546,13 @@ async function publish(options, state) {
     if (options.verify === false) fail(error.message);
     receiptConfirmed = false;
   }
+  emitLog(options.onLog, receiptConfirmed ? 'info' : 'warn', 'publish.receipt', {receiptConfirmed,receiptRecovered});
   const summary = { saved: receiptConfirmed || receiptRecovered ? true : null, receiptConfirmed, receiptRecovered,
     verified: false, expId, tabName:draft.tabName, modulesAdded: missing.length, imagesUploaded: uploads.length,
     attachmentsUploaded: 0, attachmentsSkipped };
   let readback;
   if (!receiptConfirmed || toUpload.length) {
-    try { readback = await verifyDraft(client, readComplete, draft, payload, html, rows, originalFiles); }
+    try { readback = await verify(readComplete, originalFiles); }
     catch (error) {
       if (!receiptConfirmed) fail('Draft save unconfirmed. Check the record before retrying.');
       if (error instanceof PublicationError) throw error;
@@ -540,7 +563,7 @@ async function publish(options, state) {
   const added = [];
   const boundFileIds = new Set(originalFiles.map(file => file.fileId));
   for (const attachment of toUpload) {
-    const file = await uploadAttachment(client, roles.get('attachments').relayId, attachment, {boundFileIds});
+    const file = await uploadAttachment(client, roles.get('attachments').relayId, attachment, {boundFileIds,onLog:options.onLog});
     added.push(file);
     boundFileIds.add(file.fileId);
   }
@@ -549,6 +572,7 @@ async function publish(options, state) {
     for (let retry = 0; retry < 2; retry++) {
       const files = identifyModules(latest.modules).get('attachments')?.uploadedFiles;
       if (!files || added.every(item => files.some(file => file.fileId === item.fileId))) break;
+      emitLog(options.onLog, 'warn', 'publish.retry', {count:retry+1});
       await new Promise(resolve => setTimeout(resolve, 200));
       latest = await readComplete();
     }
@@ -556,8 +580,7 @@ async function publish(options, state) {
   }
   if (!readback || added.length) {
     try {
-      readback = await verifyDraft(client, added.length ? readWithAttachments : readComplete, draft,
-        payload, html, rows, [...originalFiles, ...added]);
+      readback = await verify(added.length ? readWithAttachments : readComplete, [...originalFiles, ...added]);
     } catch (error) {
       if (error instanceof PublicationError) throw error;
       fail('Draft save was accepted but readback could not be verified.');

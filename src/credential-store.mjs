@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { emitLog } from './runtime-logger.mjs';
 
 const maxPayload = 128 * 1024;
 const commonScript = [
@@ -76,17 +77,23 @@ export function defaultCredentialPath() {
 }
 
 // A provider receives only the static command and Base64 stdin, and returns Base64 stdout.
-export function createCredentialStore({ filePath = defaultCredentialPath(), provider = runPowerShell } = {}) {
-  return {
+export function createCredentialStore({ filePath = defaultCredentialPath(), provider = runPowerShell, onLog, rememberSecret } = {}) {
+  function protectedCredentials(value) {
+    const checked = credentials(value);
+    for (const field of Object.values(checked)) rememberSecret?.(field);
+    return checked;
+  }
+  const store = {
     async has() {
       try { await access(filePath); return true; }
       catch (error) { if (error.code === 'ENOENT') return false; throw error; }
     },
     async save(value) {
-      const input = Buffer.from(JSON.stringify(credentials(value)), 'utf8');
+      const input = Buffer.from(JSON.stringify(protectedCredentials(value)), 'utf8');
       let encrypted;
       try { encrypted = await dpapi(provider, 'encrypt', input.toString('base64')); }
       finally { input.fill(0); }
+      rememberSecret?.(encrypted);
       await mkdir(path.dirname(filePath), { recursive: true });
       const temporary = filePath + '.' + randomUUID() + '.tmp';
       const handle = await open(temporary, 'wx', 0o600);
@@ -104,9 +111,10 @@ export function createCredentialStore({ filePath = defaultCredentialPath(), prov
         if (contents.length > maxPayload + 100) throw new Error();
         const envelope = JSON.parse(contents);
         if (envelope?.version !== 1) throw new Error();
+        rememberSecret?.(envelope.encrypted);
         const output = await dpapi(provider, 'decrypt', envelope.encrypted);
         const plain = Buffer.from(output, 'base64');
-        try { return credentials(JSON.parse(plain.toString('utf8'))); }
+        try { return protectedCredentials(JSON.parse(plain.toString('utf8'))); }
         finally { plain.fill(0); }
       } catch {
         throw new Error('无法读取已保存的 Windows 凭据。');
@@ -114,4 +122,16 @@ export function createCredentialStore({ filePath = defaultCredentialPath(), prov
     },
     async clear() { await rm(filePath, {force: true}); },
   };
+  async function operation(method, ...args) {
+    const start = Date.now();
+    try {
+      const result = await store[method](...args);
+      emitLog(onLog, 'info', 'credentials.'+method, {durationMs:Date.now()-start, ok:true});
+      return result;
+    } catch (error) {
+      emitLog(onLog, 'error', 'credentials.'+method, {durationMs:Date.now()-start, ok:false});
+      throw error;
+    }
+  }
+  return {has:store.has, save:value => operation('save',value), load:() => operation('load'), clear:() => operation('clear')};
 }

@@ -19,6 +19,12 @@ nav [aria-current] { background:#e0ebe3; color:#164f3b }
 nav [aria-current] b { background:#245941; color:white; border-color:#245941 }
 .file-label { border-top:1px solid #d9e2dd; margin:35px 12px 0; padding-top:22px; font-size:12px; color:#62736b }
 #filename { margin:8px 12px; font-size:13px; overflow-wrap:anywhere }
+.log-export { margin:22px 8px; padding-top:16px; border-top:1px solid #d9e2dd; display:grid; gap:7px; color:#173e37 }
+.log-export h2 { font-size:14px; margin:0 }
+.log-export p { margin:0; font-size:12px; color:#54685c; overflow-wrap:anywhere }
+.log-export button { font-size:13px; padding:6px 8px; text-align:left; border-color:#d9e2dd }
+#logExportStatus:empty { display:none }
+@media(max-width:780px){.log-export { margin:8px 0 0; padding-top:8px; display:flex; align-items:center; justify-content:center; flex-wrap:wrap }}
 main { width:100%; max-width:1030px; margin:0 auto; padding:40px clamp(18px,4vw,64px) }
 h1 { font-size:clamp(26px,3vw,36px); letter-spacing:.02em; margin:0 0 8px }
 h2 { font-size:18px; margin:0 0 15px }

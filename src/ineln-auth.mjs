@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
+import { emitLog } from './runtime-logger.mjs';
 
 export const DEFAULT_AUTH_BASE = 'https://fdljzplug.integle.com';
 export const DEFAULT_ELN_BASE = 'https://fdljzeln.integle.com';
@@ -105,7 +106,7 @@ function rejectReflection(result, markers) {
   }
 }
 
-function secretGuard() {
+function secretGuard(rememberSecret) {
   const markers = new Set();
   function remember(value) {
     if (typeof value !== 'string' || !value) return;
@@ -113,6 +114,7 @@ function secretGuard() {
     try { forms.add(decodeURIComponent(value)); } catch { /* Cookie values can be opaque. */ }
     for (const form of forms) {
       if (!form) continue;
+      if (!markers.has(form)) rememberSecret?.(form);
       markers.add(form);
       try { markers.add(encodeURIComponent(form)); } catch { /* Malformed unicode has no URI representation. */ }
       markers.add(form.replace(/[&<>"']/g, char => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[char]));
@@ -122,7 +124,8 @@ function secretGuard() {
     remember,
     cookie(name, value) {
       const unquoted = value.replace(/^"(.*)"$/, '$1');
-      if (preferenceCookies.has(name.toLowerCase()) || /^hm_l(?:vt|pvt)_/i.test(name) || unquoted.length < 6) return;
+      if (preferenceCookies.has(name.toLowerCase()) || /^hm_l(?:vt|pvt)_/i.test(name)) return;
+      if (unquoted.length < 6) { rememberSecret?.(unquoted); return; }
       remember(name + '=' + value);
       remember(unquoted);
     },
@@ -186,8 +189,8 @@ function cookieJar(guard) {
   };
 }
 
-export function createCookieSession({ baseUrl, cookieHeader, cookieFilePath }) {
-  const guard = secretGuard();
+export function createCookieSession({ baseUrl, cookieHeader, cookieFilePath, rememberSecret }) {
+  const guard = secretGuard(rememberSecret);
   guard.remember(cookieHeader);
   const jar = cookieJar(guard);
   jar.seed(validatedOrigin(baseUrl), loadCookie(cookieHeader, cookieFilePath));
@@ -208,6 +211,7 @@ function mfaFields(info) {
 export function createAuthSession(options = {}) {
   const credentials = options.credentials ?? options;
   const { account, password } = credentials;
+  const {onLog, rememberSecret} = options;
   let mfaKey = credentials.mfaKey ?? '';
   if (typeof account !== 'string' || !account.trim() || typeof password !== 'string' || !password ||
       typeof mfaKey !== 'string') throw new AuthError('请填写账号与密码。');
@@ -217,8 +221,9 @@ export function createAuthSession(options = {}) {
     eln = validatedOrigin(options.elnBase ?? options.baseUrl ?? process.env.INELN_BASE_URL ?? DEFAULT_ELN_BASE);
   } catch { throw new AuthError('鹰谷登录站点或 ELN 站点地址无效。'); }
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const guard = secretGuard();
+  const guard = secretGuard(rememberSecret);
   const jar = cookieJar(guard);
+  rememberSecret?.(account.trim());
   for (const value of [password, mfaKey]) guard.remember(value);
   let ready = false, pending, challenge, inFlight;
   let initialCodeInfo = credentials.mfaCodeInfo;
@@ -229,7 +234,8 @@ export function createAuthSession(options = {}) {
   assertPlugLoginEndpoint(preflight);
   assertPlugLoginEndpoint(loginUrl);
 
-  async function send(url, { html = false, body } = {}) {
+  async function send(url, { html = false, body, event } = {}) {
+    const started = Date.now();
     const headers = { 'User-Agent': USER_AGENT, 'Accept-Language': ACCEPT_LANGUAGE, Accept: html ? HTML_ACCEPT : 'application/json, text/javascript, */*; q=0.01' };
     if (!html) headers['X-Requested-With'] = 'XMLHttpRequest';
     if (body) Object.assign(headers, { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Origin: auth.origin, Referer: preflight.href });
@@ -238,7 +244,15 @@ export function createAuthSession(options = {}) {
     let response;
     try {
       response = await fetchImpl(url.href, { method: body ? 'POST' : 'GET', headers, body, redirect: 'manual', signal: AbortSignal.timeout(30000) });
-    } catch { throw new AuthError('无法连接登录站点，请检查网络连接。'); }
+    } catch {
+      emitLog(onLog, 'error', event, {durationMs:Date.now()-started, ok:false});
+      throw new AuthError('无法连接登录站点，请检查网络连接。');
+    }
+    const ok = Boolean(response?.ok || redirects.has(response?.status));
+    if (event !== 'auth.check' || !ok) {
+      emitLog(onLog, ok ? 'info' : 'warn', event, {durationMs:Date.now()-started, ok,
+        ...(Number.isInteger(response?.status) ? {status:response.status} : {})});
+    }
     if (!response || response.redirected || (response.url && response.url !== url.href)) throw new AuthError('登录服务返回了无效地址。');
     try { jar.ingest(url, response); } catch { throw new AuthError('登录站点返回的会话信息无效。'); }
     return response;
@@ -250,7 +264,7 @@ export function createAuthSession(options = {}) {
   async function readPreflight() {
     let url = preflight;
     for (let hops = 0; ; hops++) {
-      const response = await send(url, { html: true });
+      const response = await send(url, { html: true, event:'auth.preflight' });
       if (!redirects.has(response.status)) {
         if (!response.ok) {
           await response.body?.cancel();
@@ -274,7 +288,7 @@ export function createAuthSession(options = {}) {
   async function sso() {
     let url = new URL('/', eln);
     for (let hops = 0; ; hops++) {
-      const response = await send(url, { html: true });
+      const response = await send(url, { html: true, event:'auth.sso' });
       await response.body?.cancel();
       if (!redirects.has(response.status)) {
         if (!response.ok) throw new AuthError('账号验证通过，但 ELN 单点登录失败（HTTP ' + response.status + '）。');
@@ -294,8 +308,12 @@ export function createAuthSession(options = {}) {
       url.hash = '';
     }
     if (!jar.get(eln, 'integle_session')) throw new AuthError('账号验证通过，但未取得 ELN 会话。');
-    const status = await json(await send(new URL('/?r=site/is-login', eln)));
-    if (String(status?.status) !== '1') throw new AuthError('账号验证通过，但 ELN 未确认登录状态。');
+    const started = Date.now();
+    const response = await send(new URL('/?r=site/is-login', eln), {event:'auth.check'});
+    const status = await json(response);
+    const ok = String(status?.status) === '1';
+    emitLog(onLog, ok ? 'info' : 'warn', 'auth.check', {durationMs:Date.now()-started, ok, status:response.status});
+    if (!ok) throw new AuthError('账号验证通过，但 ELN 未确认登录状态。');
   }
 
   async function authenticate(info) {
@@ -312,7 +330,7 @@ export function createAuthSession(options = {}) {
       guard.remember(fields.code);
       for (const [key, value] of Object.entries(fields)) form.set('mfaCodeInfo[' + key + ']', value);
     }
-    const result = await json(await send(loginUrl, { body: form }));
+    const result = await json(await send(loginUrl, { body: form, event:'auth.login' }));
     const data = result?.data;
     if (data?.forbidden && !['0','false'].includes(data.forbidden)) throw new AuthError('鹰谷账号已被禁用，请联系管理员。');
     if (data?.message === 'code out off expire') throw new AuthError('邮箱验证码已过期，请重新发送验证码。');
@@ -325,6 +343,8 @@ export function createAuthSession(options = {}) {
         throw new AuthError('需要邮箱验证，但验证码邮件发送失败。请稍后再试。');
       }
       pending = mfaFields(data.codeInfo ?? {});
+      for (const value of Object.values(pending)) if (typeof value === 'string') rememberSecret?.(value);
+      emitLog(onLog, 'warn', 'auth.mfa');
       let email = typeof data.email === 'string' && data.email.includes('@') ? data.email : '';
       try { guard.assertSafeResult(email); } catch { email = ''; }
       const codeInfo = {};
@@ -352,7 +372,13 @@ export function createAuthSession(options = {}) {
     const info = input.mfaCodeInfo ?? initialCodeInfo;
     if (challenge && !info) return Promise.resolve(challenge);
     initialCodeInfo = undefined;
-    inFlight = authenticate(info).catch(error => {
+    const started = Date.now();
+    emitLog(onLog, 'info', 'auth.start');
+    inFlight = authenticate(info).then(result => {
+      if (result.authenticated) emitLog(onLog, 'info', 'auth.done', {durationMs:Date.now()-started});
+      return result;
+    }).catch(error => {
+      emitLog(onLog, 'error', 'auth.failed', {durationMs:Date.now()-started});
       if (error instanceof AuthError) throw error;
       throw new AuthError('登录服务返回的验证信息无效，请重新登录。');
     }).finally(() => { inFlight = undefined; });
