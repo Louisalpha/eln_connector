@@ -1,0 +1,46 @@
+{
+  "entries": [
+    {
+      "request": {
+        "method": "PUT",
+        "path": "<ELN_HOST>/api/records/{id}/draft",
+        "contentType": "application/json",
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "string(plain)"
+          },
+          {
+            "name": "cookie",
+            "value": "<REDACTED>"
+          }
+        ],
+        "body": {
+          "kind": "json",
+          "shape": {
+            "title": "string(plain)",
+            "sections": [
+              {
+                "html": "string(html, len=11)",
+                "value": "number"
+              }
+            ],
+            "access_token": "<REDACTED>"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "contentType": "application/json",
+        "headers": [],
+        "body": {
+          "kind": "json",
+          "shape": {
+            "success": "boolean",
+            "revision": "number"
+          }
+        }
+      }
+    }
+  ]
+}

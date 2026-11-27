@@ -1,0 +1,12 @@
+{
+  "metadata": { "title": "Synthetic type specimen", "keywords": "mock; printing" },
+  "materialsRows": [
+    ["Copper tile A", "Batch 271", "", "Frame <Q>", "Mock foundry", "left & right"],
+    ["Ink stamp B", "", "14 mm", "Holder \"K\"", "", "blue"],
+    ["Paper strip C", "Batch 904", "33 mm", "", "Mock mill", ""]
+  ],
+  "procedureHtml": "<p>Arrange the dummy tiles.</p>",
+  "resultsHtml": "<p>Compare the printed letters.</p>",
+  "media": [],
+  "auditNotes": []
+}

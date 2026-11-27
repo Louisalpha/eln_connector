@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>鹰谷实验记录助手</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><span class="mark" aria-hidden="true">文</span><strong>鹰谷实验记录助手</strong><span class="header-note">本机工作台</span></header>
+  <div class="layout">
+    <aside><nav aria-label="工作步骤">
+      <button data-step="1" aria-current="step"><b>1</b>导入记录</button>
+      <button data-step="2" disabled><b>2</b>预览与编辑</button>
+      <button data-step="3"><b>3</b>上传草稿</button>
+    </nav><p class="file-label">当前文档</p><p id="filename">尚未导入</p></aside>
+    <main>
+      <p id="message" role="status" aria-live="polite"></p>
+      <section id="step1">
+        <h1>导入实验记录</h1><p class="lede">选取实验文件或粘贴本次流水账，整理后在本机核对材料、步骤与结果。</p>
+        <div class="card import">
+          <label for="docx">本次实验文件</label><input id="docx" type="file" accept=".docx,.pdf,.txt,.md">
+          <p>支持 Word、PDF、纯文本和 Markdown，单个文件最大 256 MB。</p>
+          <label for="rawNotes">或直接输入实验流水账</label>
+          <textarea id="rawNotes" rows="5" placeholder="粘贴本次实验的用料、操作和观察记录"></textarea>
+          <label for="supplementalNotes">补充改动说明（选填，随本次记录交给 AI）</label>
+          <textarea id="supplementalNotes" rows="2" placeholder="例如说明哪段手写批注是最终更正"></textarea>
+        </div>
+        <div class="card">
+          <label for="templateFile">参考模板（选填）</label>
+          <input id="templateFile" type="file" accept=".docx,.pdf,.md,.txt">
+          <p class="hint">可选师姐模板或往期实验，供 AI 参考章节和表头。数据以本次记录为准。</p>
+          <p id="templateStatus" role="status"></p><button id="clearTemplate" hidden>移除参考模板</button>
+        </div>
+        <div class="card"><h2>整理方式</h2>
+          <label class="choice"><input type="radio" name="mode" value="structure" checked><span>本地 AI 智能归类与排版（推荐）<small>整理六列材料表，分开实验步骤与结果，按参考模板编排三线表</small></span></label>
+          <label class="choice"><input type="radio" name="mode" value="template"><span>模板 / 规则离线直传<small>保留原文，使用本机编译器生成预览</small></span></label>
+          <label class="choice"><input type="radio" name="mode" value="ai"><span>本地 AI 仅逐句润色<small>分批修订正文，保留原有章节、数字与表格</small></span></label>
+          <div id="aiOptions">
+            <label>API 地址<input id="aiBase" type="text" placeholder="http://127.0.0.1:8000/v1" autocomplete="off"></label>
+            <label>API Key（选填）<input id="aiKey" type="password" autocomplete="off"></label>
+            <div class="inline"><label>模型<input id="aiModel" type="text" list="modelList"><datalist id="modelList"></datalist></label><button id="models">读取模型</button></div>
+          </div>
+          <details id="rulesPanel"><summary>内置 AI 整理规范（agent.md）</summary>
+            <label>整理规范<textarea id="agentRules" rows="12" disabled></textarea></label>
+            <label class="check"><input type="checkbox" id="saveRulesLocal">同时保存为当前 Windows 用户的本地偏好</label>
+            <div class="actions left"><button id="saveRules" disabled>应用规则</button><button id="resetRules">恢复内置规则</button></div>
+            <p id="rulesStatus" role="status"></p>
+          </details>
+        </div>
+        <div class="actions"><button id="importText">导入流水账并预览</button><button class="primary" id="preview">导入文件并预览</button></div>
+      </section>
+      <section id="step2" hidden>
+        <div class="section-head"><h1>预览与编辑</h1><button id="undo" disabled>撤销上一步修改</button></div>
+        <p class="lede">核对六列材料表及两区正文，可直接移动区块或让本地 AI 按要求修改。</p>
+        <section class="card" id="aiPanel" aria-labelledby="aiHeading" hidden>
+          <div class="section-head"><h2 id="aiHeading">本地 AI 整理进度</h2><span id="aiTime"></span></div>
+          <p id="aiProgressLabel"></p><progress id="aiProgress" max="1" value="0" aria-labelledby="aiProgressLabel"></progress>
+          <p id="aiActivity" role="status"></p><p id="aiSnippet"></p>
+          <div class="actions left"><button id="stopAi" hidden>停止整理（保留当前已改内容）</button>
+            <button id="retryAi">重新执行 AI 整理</button></div>
+          <details><summary>AI 逐句修改明细</summary><ol id="aiChanges"></ol></details>
+        </section>
+        <div class="card"><label>实验标题<input id="title"></label><label>关键词<input id="keywords"></label></div>
+        <div class="card"><div class="section-head"><h2>材料与仪器</h2><button id="addRow">添加一行</button></div>
+          <div class="scroll"><table class="grid"><thead><tr><th>名称</th><th>批号</th><th>规格</th><th>货号 / 型号</th><th>生产厂家</th><th>备注</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div>
+        </div>
+        <div class="preview-grid">
+          <section class="card"><h2>实验步骤 <small lang="en">Procedure</small></h2><p id="procedureCount" class="block-count"></p>
+            <iframe id="document" title="实验步骤预览" sandbox=""></iframe></section>
+          <section class="card"><h2>实验结果 <small lang="en">Results</small></h2><p id="resultsCount" class="block-count"></p>
+            <iframe id="resultsDocument" title="实验结果预览" sandbox=""></iframe></section>
+        </div>
+        <div class="card"><details id="audit"><summary>文档核对提示</summary><ul></ul></details>
+          <details><summary>段落块快速定位与一键移动</summary>
+            <label>查找区块<input id="findBlock" type="search" placeholder="区块编号或原文片段"></label>
+            <ul id="blockList"></ul></details></div>
+        <section class="card" id="chatPanel" aria-labelledby="chatHeading">
+          <h2 id="chatHeading">与本地 AI 对话整改</h2>
+          <div id="conversation" role="log" aria-live="polite"></div>
+          <label>修改范围<select id="chatScope">
+            <option value="all">全文上下文 + 局部补丁</option><option value="procedure">仅改步骤</option>
+            <option value="results">仅改结果</option><option value="materials">仅改材料</option>
+          </select></label>
+          <div class="actions left"><button type="button" id="askClassify">检查步骤与结果归类</button>
+            <button type="button" id="askTable">将选段改为三线表</button></div>
+          <label>问题或修改要求<textarea id="chatInput" rows="3" placeholder="可用 @P1 或 @R2 引用上方区块"></textarea></label>
+          <p id="chatStatus" role="status"></p>
+          <div class="actions"><button id="stopChat" hidden>停止对话</button><button class="primary" id="sendChat">发送</button></div>
+        </section>
+        <div class="card"><h2>随附文件</h2><label class="check"><input type="checkbox" id="attachWord">附带导入的原文件（Word / PDF / 文本）</label>
+          <label>添加其他本地附件<input id="extras" multiple type="file"></label><ul id="files"></ul></div>
+        <div class="actions"><button data-go="1">返回导入</button><button class="primary" data-go="3">选择上传目标</button></div>
+      </section>
+      <section id="step3" hidden>
+        <h1>上传草稿</h1><p class="lede">首次登录可能需要邮箱验证码。</p>
+        <div class="card"><div class="section-head"><h2>鹰谷账号</h2><span id="credState" role="status"></span></div>
+          <p class="hint">独立桌面窗口与系统浏览器相互隔离，请直接在此输入或保存鹰谷账号密码，可先点“测试登录连接”确认连通。</p>
+          <label>账号<input id="account" autocomplete="off" placeholder="使用已保存凭据时留空"></label>
+          <label>密码<input id="password" type="password" autocomplete="off"></label>
+          <div class="actions left"><button id="saveCred">加密保存到本机</button><button id="clearCred">清除已保存凭据</button></div>
+          <details><summary>备用方式：粘贴浏览器 Cookie（仅微信扫码等无密码登录时使用）</summary>
+            <label>本次会话 Cookie<input type="password" id="cookieHeader" autocomplete="off" spellcheck="false"></label>
+            <p class="hint">使用此方式时请留空账号和密码。Cookie 仅在本次会话中使用。</p>
+          </details>
+          <button id="testAuth">测试登录连接</button>
+        </div>
+        <div class="card"><h2>目标实验页</h2><label>选择方式<select id="targetType">
+          <option value="number">按页码定位</option><option value="draft">从我的草稿中选择</option><option value="new">在记录本中新建空白页</option>
+        </select></label><label id="numberLabel">实验页码<input id="expNum" placeholder="例如 N260769-002"></label>
+          <label id="targetLabel" hidden><span id="targetCaption"></span><select id="targetList"></select></label>
+          <p class="hint" id="targetHint" hidden>首次点击后读取候选项，选定后再次点击上传。</p></div>
+        <div class="actions"><button data-go="2" disabled>返回预览</button><button class="primary" id="publish" disabled>立即登录并上传</button></div>
+        <div class="card report" id="report" hidden tabindex="-1"><h2>草稿回读核验报告</h2><dl></dl></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="mfa"><form id="mfaForm"><h2>邮箱验证</h2><p id="mfaInfo"></p>
+    <label>四位验证码<input id="code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="one-time-code"></label>
+    <p id="mfaStatus" role="status"></p><div class="actions"><button type="button" id="resendMfa">重新发送验证码</button><button type="button" id="cancelMfa">取消</button><button class="primary">验证并继续</button></div>
+  </form></dialog>
+</body></html>

@@ -1,0 +1,515 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import http from 'node:http';
+import path from 'node:path';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+import { openWorkbench, startGuiServer } from '../src/local-gui-server.mjs';
+import { blocksToBundle, bundleToBlocks } from '../src/record-blocks.mjs';
+import { AuthError } from '../src/ineln-auth.mjs';
+import { makeMock, expId } from './fixtures/ineln-mock.mjs';
+import { syntheticAnnotatedPdf } from './fixtures/make-pdf.mjs';
+
+const word = new URL('../examples/synthetic-record.docx', import.meta.url);
+const testDirectory = fileURLToPath(new URL('.', import.meta.url));
+const fakeStore = () => {
+  let saved;
+  return { async has() { return !!saved; }, async load() { return saved; },
+    async save(value) { saved = value; }, async clear() { saved = null; } };
+};
+async function gui(t, options = {}) {
+  const workRoot = await mkdtemp(path.join(testDirectory, '.test-workbench-'));
+  const store = fakeStore();
+  const app = await startGuiServer({ workRoot, store, localAppData:null, ...options });
+  t.after(async () => {
+    try { await app.close(); assert.deepEqual(await readdir(workRoot), []); }
+    finally { await rm(workRoot, { recursive:true, force:true }); }
+  });
+  const { origin, searchParams } = new URL(app.url);
+  const headers = { 'x-local-token': searchParams.get('token'), origin };
+  async function api(route, body = {}, fileName) {
+    return fetch(origin + '/api/' + route, { method:'POST',
+      headers: fileName ? {...headers,'x-file-name':encodeURIComponent(fileName)} : {...headers,'content-type':'application/json'},
+      body: fileName ? body : JSON.stringify(body) });
+  }
+  async function ok(route, body, fileName) {
+    const res = await api(route, body, fileName);
+    const data = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(data));
+    return data;
+  }
+  return {app, origin, api, ok, headers, store, workRoot};
+}
+const credentials = {account:'mock-gui-account', password:'mock-gui-password'};
+const edit = {title:'本机合成标题',keywords:'fixture',rows:[['A','B','C','D','E','F']],
+  target:{type:'number',value:'N260769-002'},attachmentIds:[],attachDocx:false};
+
+test('removing a staged attachment forgets its ID across refreshes and only unlinks that file', async t => {
+  const {origin, api, ok, headers, workRoot} = await gui(t);
+  await ok('import-text',{text:'折叠虚构纸片。'});
+  const first = await ok('attachment', Buffer.from('A'),'纸片甲.txt');
+  const second = await ok('attachment', Buffer.from('B'),'纸片乙.txt');
+  const [folder] = await readdir(workRoot);
+  const staged = entry => path.join(workRoot,folder,entry.id,entry.name);
+  assert.equal((await api('attachment/remove',{id:'../纸片乙.txt'})).status,400);
+  assert.deepEqual(await ok('attachment/remove',{id:first.id}),{removed:true});
+  await assert.rejects(readFile(staged(first)),{code:'ENOENT'});
+  assert.equal(await readFile(staged(second),'utf8'),'B');
+  const state = await (await fetch(origin+'/api/workbench',{headers})).json();
+  assert.deepEqual(state.attachments,[{id:second.id,name:second.name}]);
+});
+
+test('workbench serves local assets and binds Host, Origin and token on each API request', async t => {
+  const {app,origin,headers} = await gui(t);
+  const index = await fetch(app.url);
+  assert.equal(index.status,200);
+  assert.match(index.headers.get('content-security-policy'), /default-src 'none'/);
+  const html = await index.text();
+  assert.match(html,/立即登录并上传/);
+  assert.doesNotMatch(html,/(?:href|src)="https?:|\s(onclick|onsubmit)=/i);
+  assert.equal((await fetch(origin + '/')).status,403);
+  for (const asset of ['/app.js','/style.css']) assert.equal((await fetch(origin + asset)).status,200);
+  for (const overrides of [{'x-local-token':''},{'x-local-token':'x'.repeat(64)},{origin:'null'},{origin:'http://example.invalid'},{origin:''}]) {
+    const r = await fetch(origin + '/api/credentials/status',{method:'POST',headers:{...headers,...overrides}});
+    assert.equal(r.status,403);
+  }
+  const wrongHost = http.request(origin + '/api/credentials/status',{method:'POST',headers:{...headers,host:'outside.invalid'}});
+  const received = once(wrongHost,'response'); wrongHost.end('{}');
+  const [res] = await received; res.resume();
+  assert.equal(res.statusCode,403);
+  assert.equal((await fetch(origin + '/api/credentials/status')).status,405);
+});
+
+test('launcher entry emits exactly one ready handshake and exits on launcher stdin EOF', async () => {
+  const entry = new Worker(new URL('../src/local-gui-server.mjs',import.meta.url), {
+    stdin:true,stdout:true,stderr:true,argv:['--launcher'],env:{...process.env,LOCALAPPDATA:testDirectory},
+  });
+  try {
+    const exit = once(entry,'exit');
+    const [line] = await once(entry.stdout,'data');
+    const ready = JSON.parse(line.toString());
+    assert.deepEqual(Object.keys(ready),['ready','url','port']);
+    assert.equal(ready.ready,true);
+    assert.equal(new URL(ready.url).origin,'http://127.0.0.1:' + ready.port);
+    assert.equal((await fetch(ready.url)).status,200);
+    entry.stdin.end();
+    assert.deepEqual(await exit,[0]);
+  } finally { await entry.terminate(); }
+});
+
+test('GUI offline import, credential actions and optional blank AI make zero ELN calls; MFA retains original file choices', async t => {
+  let logins = 0, publishes = 0;
+  const source = await readFile(word);
+  const {ok,api,store} = await gui(t, {
+    sessionFactory(options) {
+      let first = true;
+      assert.deepEqual(options.credentials,credentials);
+      return { async login(answer) {
+        logins++;
+        if (first) { first = false; return {mfaRequired:true,email:'f***@example.invalid',codeInfo:{attempt:'A'},isVerifyCodeSend:true}; }
+        assert.deepEqual(answer,{mfaCodeInfo:{attempt:'A',code:'1234'}});
+        await options.onMfaKey('fictional-device-key');
+        return {authenticated:true};
+      } };
+    },
+    async publish(options) {
+      publishes++;
+      assert.deepEqual(await readFile(options.originalDocxPath),source);
+      assert.equal(await readFile(options.extraAttachmentPaths[0],'utf8'),'sample text');
+      assert.deepEqual(options.bundle.materialsRows,edit.rows);
+      assert.equal(options.bundle.metadata.title,edit.title);
+      assert.equal(options.attachDocx,true);
+      return {expId,verified:true,saved:true,readback:{materialRows:1,attachments:2}};
+    },
+  });
+  assert.equal((await api('import',source,'../document.docx')).status,400);
+  const imported = await ok('import',source,'虚构实验.docx');
+  assert.match(imported.bundle.procedureHtml, /<table\b/);
+  assert.match(imported.bundle.resultsHtml,/src="media\//);
+  assert.ok(imported.bundle.media[0].base64);
+  assert.deepEqual(await ok('organize',{ai:{enabled:true,baseUrl:''}}),{bundle:imported.bundle});
+  assert.deepEqual(await ok('models',{ai:{enabled:false,baseUrl:'http://outside.invalid'}}),{models:[]});
+  assert.deepEqual(await ok('credentials/save',credentials),{saved:true});
+  assert.deepEqual(await ok('credentials/status'),{saved:true});
+  const {id} = await ok('attachment',Buffer.from('sample text'),'synthetic.txt');
+  assert.equal(logins,0);
+  const challenge = await ok('publish',{...edit,attachDocx:true,attachmentIds:[id]});
+  assert.deepEqual(challenge,{mfaRequired:true,email:'f***@example.invalid',isVerifyCodeSend:true});
+  assert.equal(publishes,0);
+  assert.equal((await api('mfa',{code:'12345'})).status,400);
+  assert.equal((await ok('mfa',{code:'1234'})).published,true);
+  assert.equal((await store.load()).mfaKey,'fictional-device-key');
+  assert.equal(publishes,1);
+  assert.equal((await api('mfa',{code:'1234'})).status,400);
+  assert.deepEqual(await ok('credentials/clear'),{saved:false});
+});
+
+for (const type of ['draft','new']) test('GUI explicitly selects ' + type + ' after a read-only target list', async t => {
+  const calls = [];
+  const session = { async login() { calls.push('login'); } };
+  const {ok,api} = await gui(t, { sessionFactory:() => session,
+    async targets({authSession}) {
+      assert.equal(authSession,session);
+      calls.push('list');
+      return {books:[{bookId:'17',name:'合成记录本'}],drafts:[{expId:'17',title:'草稿'}]};
+    },
+    async publish(options) {
+      assert.equal(options.authSession,session);
+      assert.equal(type === 'draft' ? options.expId : options.bookId,'17');
+      assert.equal(options.createNewPage,type === 'new' ? true : undefined);
+      calls.push('publish');
+      return {verified:true,readback:{}};
+    },
+  });
+  await ok('import',await readFile(word),'record.docx');
+  const body = {...edit,credentials,target:{type,value:''}};
+  assert.equal((await api('publish',{...body,target:{type,value:'17'}})).status,400);
+  assert.deepEqual(calls,[]);
+  assert.equal((await ok('publish',body)).selectTarget,true);
+  assert.deepEqual(calls,['login','list']);
+  assert.equal((await ok('publish',{...body,target:{type,value:'17'}})).published,true);
+  assert.deepEqual(calls,['login','list','publish']);
+});
+
+test('GUI imports the on-disk Word and verifies a full publication through real Plug and ELN loopback HTTP', async t => {
+  const mock = makeMock();
+  const upstream = http.createServer(async (req,res) => {
+    try {
+      const url = new URL(req.url, 'http://' + req.headers.host);
+      const route = url.searchParams.get('r') ?? url.pathname;
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      if (route === '/site/login-account') return res.writeHead(200,{'set-cookie':'ldap_check=0; Path=/'}).end('ok');
+      if (route === '/site/login') return res.writeHead(200,{'set-cookie':'sims_u=fictional-plug; Path=/'}).end('{"status":1}');
+      if (route === '/') return res.writeHead(200,{'set-cookie':'integle_session=fictional-session; Path=/'}).end('ok');
+      if (route === 'site/is-login') return res.end('{"status":1}');
+      if (route === 'experiment/get-exp-id-by-exp-num') return res.end(JSON.stringify({status:1,data:expId}));
+      assert.match(req.headers.cookie,/integle_session=fictional-session/);
+      const reply = await mock.handle(new Request(url,{method:req.method,headers:req.headers,body:chunks.length ? Buffer.concat(chunks) : undefined}));
+      res.writeHead(reply.status,Object.fromEntries(reply.headers));
+      res.end(Buffer.from(await reply.arrayBuffer()));
+    } catch { res.writeHead(500).end(); }
+  });
+  upstream.listen(0,'127.0.0.1'); await once(upstream,'listening');
+  t.after(() => new Promise(resolve => {upstream.close(resolve);upstream.closeAllConnections();}));
+  const base = 'http://127.0.0.1:' + upstream.address().port;
+  const {ok} = await gui(t,{connection:{authBase:base,elnBase:base}});
+  await ok('import',await readFile(word),'synthetic.docx');
+  const {report} = await ok('publish',{...edit,credentials});
+  assert.equal(report.verified,true);
+  assert.equal(report.readback.materialRows,1);
+  assert.ok(report.readback.images >= 1 && report.readback.tables >= 1);
+  assert.equal(mock.state.calls.filter(call => call.route === 'experiment/save-experiment').length,1);
+});
+
+test('connection test reports the MFA error, allows resending and counts targets after retrying the same session', async t => {
+  const calls = [];
+  const challenge = attempt => ({
+    mfaRequired:true, isVerifyCodeSend:true, email:'f***@example.invalid', codeInfo:{attempt},
+  });
+  const {ok, api} = await gui(t, {
+    sessionFactory({credentials: supplied}) {
+      assert.deepEqual(supplied, credentials);
+      calls.push('session');
+      return {
+        async login(answer) {
+          if (!answer) return challenge('first');
+          const {attempt, code} = answer.mfaCodeInfo;
+          calls.push(attempt);
+          if (code === '0000') throw new AuthError('邮箱验证码不正确，请重新输入。');
+          assert.equal(code,'1234');
+          return {authenticated:true};
+        },
+        async resendMfa() { calls.push('resend'); return challenge('second'); },
+      };
+    },
+    async targets() {
+      calls.push('list');
+      return {books:[{bookId:'9'}], drafts:[{expId:'14',status:'草稿'}, {expId:'15',status:'已锁定'}]};
+    },
+    async publish() { assert.fail('read-only connection test tried to publish'); },
+  });
+  const publicMfa = {mfaRequired:true, email:'f***@example.invalid', isVerifyCodeSend:true};
+  assert.deepEqual(await ok('auth/test',{credentials}), publicMfa);
+  const bad = await api('mfa',{code:'0000'});
+  assert.equal(bad.status,401);
+  assert.deepEqual(await bad.json(),{error:'邮箱验证码不正确，请重新输入。'});
+  assert.deepEqual(await ok('mfa/resend'), publicMfa);
+  assert.deepEqual(await ok('mfa',{code:'1234'}),{connected:true,bookCount:1,draftCount:1});
+  assert.deepEqual(calls,['session','first','resend','second','list']);
+});
+
+test('one-session Cookie connection lists targets on loopback and can be reused for the selected draft', async t => {
+  const browserCookie = 'integle_session=fictional-browser-session';
+  const routes = [], sentCookies = [];
+  const server = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain request */ }
+    const route = new URL(req.url,'http://127.0.0.1').searchParams.get('r');
+    routes.push(route);
+    sentCookies.push(req.headers.cookie);
+    const data = route === 'selection/get-book-list-template'
+      ? {bookListData:[{id:9,book_code:'N999001',name:'蛋白纯化虚构本'}],templateData:[]}
+      : {tableHtml:'<table><tr data-exp-id="41" data-exp-num="N999001-001" data-status="草稿"><td>纸模型</td></tr></table>'};
+    res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({status:1,data}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => new Promise(done => { server.close(done); server.closeAllConnections(); }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const store = {load() { assert.fail('cookie fallback read the DPAPI store'); }, save() { assert.fail('cookie was persisted'); }};
+  let published = 0;
+  const {ok, api} = await gui(t, { store, connection:{elnBase:base,authBase:base},
+    sessionFactory() { assert.fail('cookie fallback initiated Plug login'); },
+    async publish({expId, client}) {
+      assert.equal(expId,'41');
+      await client.requestDraftRoute('experiment-list/my',{body:new URLSearchParams({page:'1',limit:'30'})});
+      published++;
+      return {verified:true, readback:{}};
+    },
+  });
+  await ok('import',await readFile(word),'fixture.docx');
+  const mixed = await api('auth/test',{credentials,cookieHeader:browserCookie});
+  assert.equal(mixed.status,400);
+  const message = await mixed.text();
+  assert.ok(!message.includes(browserCookie) && !message.includes(credentials.password));
+  assert.deepEqual(routes,[]);
+  assert.deepEqual(await ok('auth/test',{cookieHeader:browserCookie}), {connected:true,bookCount:1,draftCount:1});
+  const body = {...edit, useTestedSession:true, target:{type:'draft',value:''}};
+  const list = await ok('publish',body);
+  assert.equal(list.selectTarget,true);
+  assert.ok(!JSON.stringify(list).includes(browserCookie));
+  assert.equal(list.drafts[0].expId,'41');
+  assert.equal((await ok('publish',{...body,target:{type:'draft',value:'41'}})).published,true);
+  assert.equal(published,1);
+  assert.deepEqual(routes,['selection/get-book-list-template','experiment-list/my','selection/get-book-list-template','experiment-list/my','experiment-list/my']);
+  assert.ok(sentCookies.every(cookie => cookie === browserCookie));
+});
+
+async function* ndjson(response) {
+  assert.match(response.headers.get('Content-Type'),/^application\/x-ndjson\b/);
+  let fragment = '';
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    const lines = (fragment + chunk).split('\n');
+    fragment = lines.pop();
+    for (const line of lines) if (line) yield JSON.parse(line);
+  }
+  assert.equal(fragment, '');
+}
+
+test('agent rules use token-bound GET and an explicit per-user override, with independent in-memory changes', async t => {
+  const localAppData = await mkdtemp(path.join(testDirectory,'.test-rules-'));
+  t.after(() => rm(localAppData,{recursive:true,force:true}));
+  const a = await gui(t,{localAppData});
+  const get = (app,headers = app.headers) => fetch(app.origin+'/api/agent-rules',{headers});
+  assert.equal((await get(a,{})).status,403);
+  assert.equal((await get(a,{...a.headers,origin:'http://outside.invalid'})).status,403);
+  const defaults = await (await get(a,{'x-local-token':a.headers['x-local-token']})).json();
+  assert.equal(defaults.custom,false);
+  assert.equal(defaults.rules,await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8'));
+  assert.equal((await a.ok('agent-rules',{rules:'会话内虚构排版规则'})).custom,true);
+  assert.deepEqual(await readdir(localAppData),[]);
+  const persistent = '始终标注纸模型原稿中的修改';
+  await a.ok('agent-rules',{rules:persistent,saveLocal:true});
+  const saved = path.join(localAppData,'InELNAssistant','agent-override.md');
+  assert.equal(await readFile(saved,'utf8'),persistent);
+  const b = await gui(t,{localAppData});
+  assert.equal((await (await get(b)).json()).rules,persistent);
+  assert.deepEqual(await b.ok('agent-rules',{reset:true}),defaults);
+  assert.equal(await readFile(saved,'utf8'),persistent);
+  await b.ok('agent-rules',{reset:true,saveLocal:true});
+  await assert.rejects(readFile(saved),{code:'ENOENT'});
+  const c = await gui(t);
+  assert.equal((await c.api('agent-rules',{rules:persistent,saveLocal:true})).status,400);
+});
+
+test('text import, reference, structure, local moves, scoped chat and undo share one document while retaining the original attachment', async t => {
+  const text = '材料：虚构纸片\n拿出纸片。\n观察到虚构纸片有折痕。';
+  let sourceRead;
+  const {ok,api,origin,headers} = await gui(t,{
+    sessionFactory:() => ({async login() {return {authenticated:true};}}),
+    async publish(options) {
+      assert.equal(options.attachSource,true);
+      sourceRead = await readFile(options.originalSourcePath,'utf8');
+      return {verified:true};
+    },
+    aiFactory:() => ({
+      async structureDetailed(bundle,options) {
+        assert.equal(options.agentRules,'按虚构纸模型核对');
+        assert.equal(options.supplementalNotes,'纸片标签已更新');
+        assert.match(options.referenceTemplate,/三线表/);
+        assert.doesNotMatch(options.referenceTemplate,/9876|旧样品名/);
+        const doc = bundleToBlocks(bundle);
+        doc.metadata.title = '虚构折纸观察';
+        return {...blocksToBundle(doc,bundle),explanation:'按操作和观测区分。',notes:['待补纸片来源。']};
+      },
+      async chatRevise(bundle,{message,scope,targetBlockIds,history}) {
+        if (message === '为什么这样分？') {
+          assert.match(history[0].content,/按操作和观测区分。\n待补纸片来源/);
+          return {bundle,reply:'这里记载观察。',appliedCount:0,warnings:[]};
+        }
+        assert.equal(scope,'results');
+        assert.ok(history.some(h=>h.content === '为什么这样分？'));
+        const doc = bundleToBlocks(bundle);
+        doc.resultsBlocks.find(b=>b.id === targetBlockIds[0]).text = '虚构折痕清晰。';
+        return {...blocksToBundle(doc,bundle),reply:'已更新所选观察段。',appliedCount:1};
+      },
+    }),
+  });
+  const getState = async () => (await fetch(origin+'/api/workbench',{headers})).json();
+  const terminal = async (route,body) => {
+    let last;
+    for await (const event of ndjson(await api(route,body))) last = event;
+    assert.equal(last.type,'done',JSON.stringify(last));
+    return last;
+  };
+  assert.equal((await getState()).current,false);
+  assert.equal((await api('import-text',{text:'  '})).status,400);
+  assert.equal((await api('import-text',{text,fileName:'../bad.txt'})).status,400);
+  const template = await ok('template',Buffer.from('## 实验步骤\n|组分|体积|\n|---|---|\n|旧样品名|9876|'),'旧记录.md');
+  assert.equal(template.tableCount,1);
+  assert.ok(template.headingCount > 0);
+  await ok('agent-rules',{rules:'按虚构纸模型核对'});
+  const imported = await ok('import-text',{text,fileName:'虚构流水账.txt'});
+  assert.deepEqual(imported.template,template);
+  assert.match(imported.bundle.resultsHtml,/折痕/);
+  const structured = await terminal('organize-stream',{mode:'structure',supplementalNotes:'纸片标签已更新'});
+  assert.equal(structured.bundle.metadata.title,'虚构折纸观察');
+  const movedId = structured.blocks.procedureBlocks.find(b=>b.text === '拿出纸片。').id;
+  const moved = await ok('blocks/move',{blockId:movedId,section:'results'});
+  assert.equal(moved.blocks.resultsBlocks.at(-1).id,movedId);
+  const ask = await terminal('ai/chat-stream',{message:'为什么这样分？'});
+  assert.equal(ask.appliedCount,0);
+  assert.deepEqual(ask.bundle,moved.bundle);
+  const patched = await terminal('ai/chat-stream',{message:'重写选中的观察段。',scope:'results',targetBlockIds:[movedId]});
+  assert.equal(patched.appliedCount,1);
+  assert.match(patched.bundle.resultsHtml,/虚构折痕清晰/);
+  assert.deepEqual((await getState()).history,patched.history);
+  const undone = await ok('bundle/undo');
+  assert.deepEqual(undone.bundle,ask.bundle);
+  assert.deepEqual(undone.history,patched.history);
+  assert.deepEqual((await ok('bundle/undo')).bundle,structured.bundle);
+  assert.deepEqual((await ok('bundle/undo')).bundle,imported.bundle);
+  assert.equal((await api('bundle/undo')).status,409);
+  await ok('publish',{...edit,credentials,attachSource:true});
+  assert.equal(sourceRead,text);
+  await ok('template/clear');
+  assert.equal((await getState()).template,null);
+  const reset = await ok('import',Buffer.from('# 虚构新记录\n记录纸片。'),'纸片.md');
+  assert.deepEqual(reset.history,[]);
+  assert.equal(reset.canUndo,false);
+});
+
+test('cancelling a streamed chat discards its unfinished patch and preserves the imported draft', async t => {
+  const {api,ok,origin,headers} = await gui(t,{aiFactory:()=>({
+    async chatRevise(bundle,{signal,onProgress}) {
+      await onProgress({type:'activity',phase:'writing'});
+      if (!signal.aborted) await once(signal,'abort',{signal:AbortSignal.timeout(3000)});
+      return {bundle:{...bundle,resultsHtml:'<p>unfinished</p>'},appliedCount:1,reply:'fixture',warnings:[]};
+    },
+  })});
+  const original = await ok('import-text',{text:'折叠虚构纸片。'});
+  const events = ndjson(await api('ai/chat-stream',{message:'核对纸片'}));
+  assert.equal((await events.next()).value.type,'activity');
+  assert.deepEqual(await ok('organize/cancel'),{cancelled:true});
+  assert.equal((await events.next()).value.type,'cancelled');
+  const state = await (await fetch(origin+'/api/workbench',{headers})).json();
+  assert.deepEqual(state.bundle,original.bundle);
+  assert.deepEqual(state.history,[]);
+});
+
+test('annotated PDF goes through the workbench and local model over HTTP, retaining its source attachment and image after a scoped patch', async t => {
+  const pdf = syntheticAnnotatedPdf();
+  let request, seenSource;
+  const model = http.createServer(async (req,res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    request = JSON.parse(Buffer.concat(chunks));
+    const {targetBlockIds} = JSON.parse(request.messages.at(-1).content);
+    const reply = {reply:'按手工复核记录整理了纸带颜色。',patches:[{op:'replace_block',id:targetBlockIds[0],
+      block:{kind:'paragraph',text:'人工复核后的虚构纸带颜色为蓝色。'}}]};
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    res.end('data: '+JSON.stringify({choices:[{delta:{content:JSON.stringify(reply)}}]})+'\n\ndata: [DONE]\n\n');
+  });
+  model.listen(0,'127.0.0.1'); await once(model,'listening');
+  t.after(()=>new Promise(done=>{model.close(done);model.closeAllConnections();}));
+  const {ok,api} = await gui(t,{
+    sessionFactory:()=>({async login(){return {authenticated:true};}}),
+    async publish(options) {
+      assert.equal(options.attachSource,true);
+      assert.equal(path.basename(options.originalSourcePath),'虚构批注.pdf');
+      seenSource = await readFile(options.originalSourcePath);
+      return {verified:true};
+    },
+  });
+  const template = await ok('template',pdf,'虚构版式.pdf');
+  assert.ok(template.headingCount && template.tableCount);
+  assert.doesNotMatch(template.summary,/虚构用户|纸带修改为蓝色/);
+  const imported = await ok('import',pdf,'虚构批注.pdf');
+  const annotated = imported.blocks.resultsBlocks.find(b=>b.text?.includes('纸带修改为蓝色'));
+  assert.ok(annotated);
+  const ai = {baseUrl:'http://127.0.0.1:'+model.address().port,model:'虚构模型'};
+  let result;
+  for await (const event of ndjson(await api('ai/chat-stream',{ai,message:'请将 @'+annotated.id+' 中的手改意见写成观察记录。',
+    scope:'results',targetBlockIds:[annotated.id]}))) result = event;
+  assert.equal(result.type,'done');
+  assert.equal(result.appliedCount,1);
+  assert.equal(request.stream,true);
+  assert.match(JSON.parse(request.messages.at(-1).content).outline,/纸带修改为蓝色/);
+  assert.ok(result.blocks.resultsBlocks.some(b=>b.text==='人工复核后的虚构纸带颜色为蓝色。'));
+  assert.match(result.bundle.resultsHtml,/media\/pdf-image-1\.png/);
+  assert.deepEqual(result.bundle.media,imported.bundle.media);
+  await ok('publish',{...edit,credentials,attachSource:true});
+  assert.deepEqual(seenSource,pdf);
+});
+
+test('source browser entry tries app mode then uses a shell-free default browser fallback', async () => {
+  const calls = [], url = 'http://127.0.0.1:1234/?token=fictional';
+  const opened = await openWorkbench(url,{platform:'win32',env:{ProgramFiles:'fixture'},launch(file,args,opts) {
+    calls.push([path.basename(file),args]);
+    assert.equal(opts.windowsHide,true);
+    const emitter = new EventEmitter();
+    emitter.unref = () => {};
+    queueMicrotask(() => file === 'rundll32.exe' ? emitter.emit('spawn') : emitter.emit('error',new Error('fixture missing')));
+    return emitter;
+  }});
+  assert.ok(opened);
+  assert.deepEqual(calls,[['msedge.exe',['--app='+url]],['chrome.exe',['--app='+url]],['rundll32.exe',['url.dll,FileProtocolHandler',url]]]);
+});
+
+test('NDJSON exposes completed batches before finishing, cancels a busy run, and retains the last completed edit', async t => {
+  let runs = 0;
+  const {ok,api,origin,headers} = await gui(t, { aiFactory:() => ({
+    async organizeDetailed(bundle,{signal,onProgress}) {
+      if (++runs === 2) {
+        assert.equal(bundle.metadata.title,'折纸虚构记录');
+        return {bundle,summary:{updated:0},changes:[]};
+      }
+      const change = {section:'标题与关键词',before:bundle.metadata.title,after:'折纸虚构记录',status:'updated'};
+      const first = {...bundle,metadata:{...bundle.metadata,title:change.after}};
+      await onProgress({type:'batch_done',batch:1,totalBatches:2,section:change.section,completed:1,total:2,changes:[change],bundle:first});
+      const wait = AbortSignal.any([signal,AbortSignal.timeout(5000)]);
+      if (!wait.aborted) await once(wait,'abort');
+      if (!signal.aborted) throw new Error('test timed out waiting for cancellation');
+      throw signal.reason;
+    },
+  }) });
+  const {bundle} = await ok('import',await readFile(word),'fictional.docx');
+  const reader = ndjson(await api('organize-stream',{ai:{enabled:true}}));
+  const {value:first} = await reader.next();
+  assert.equal(first.type,'batch_done');
+  assert.equal(first.changes[0].before,bundle.metadata.title);
+  assert.equal(first.bundle.metadata.title,first.changes[0].after);
+  assert.equal((await api('credentials/status')).status,409);
+  assert.equal((await fetch(origin+'/api/organize/cancel',{
+    method:'POST', headers:{...headers,'x-local-token':'invalid','content-type':'application/json'},body:'{}',
+  })).status,403);
+  assert.deepEqual(await ok('organize/cancel'),{cancelled:true});
+  assert.equal((await reader.next()).value.type,'cancelled');
+  assert.equal((await reader.next()).done,true);
+  const again = ndjson(await api('organize-stream',{ai:{enabled:true}}));
+  assert.equal((await again.next()).value.type,'done');
+  assert.equal((await again.next()).done,true);
+  assert.deepEqual(await ok('organize/cancel'),{cancelled:false});
+});

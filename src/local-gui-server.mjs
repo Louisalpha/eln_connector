@@ -1,0 +1,560 @@
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { once } from 'node:events';
+import { compileDocxBuffer } from './docx-record-compiler.mjs';
+import { compilePdfBuffer, compileTextBuffer } from './pdf-record-compiler.mjs';
+import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
+import { createCredentialStore } from './credential-store.mjs';
+import { AiError, createLocalAiAssistant } from './local-ai-assistant.mjs';
+import { AuthError, createAuthSession } from './ineln-auth.mjs';
+import { createInElnClient } from './ineln-protocol.mjs';
+import { PublicationError, publishDocxHeadless } from './ineln-headless-publisher.mjs';
+import { listTargets } from './ineln-targets-attachments.mjs';
+
+const uiDir = fileURLToPath(new URL('../ui/', import.meta.url));
+const defaultRulesFile = new URL('../prompts/agent.md', import.meta.url);
+const assets = new Map([['/', ['index.html', 'text/html']], ['/app.js', ['app.js', 'text/javascript']], ['/style.css', ['style.css', 'text/css']]]);
+const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self'; frame-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+const MiB = 1024 * 1024;
+class GuiError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
+function deny(message, status) { throw new GuiError(message, status); }
+function sameToken(provided, expected) {
+  const bytes = Buffer.from(typeof provided === 'string' ? provided : '');
+  return bytes.length === expected.length && timingSafeEqual(bytes, expected);
+}
+async function jsonBody(req) {
+  if ((req.headers['content-type'] || '').split(';')[0] !== 'application/json') deny('请使用 JSON 请求。', 415);
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    if ((size += chunk.length) > 4 * MiB) deny('编辑内容过大。', 413);
+    chunks.push(chunk);
+  }
+  try {
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (body && typeof body === 'object' && !Array.isArray(body)) return body;
+  } catch { /* fixed diagnostic */ }
+  deny('请求格式无效。');
+}
+function uploadName(req) {
+  let name;
+  try { name = decodeURIComponent(req.headers['x-file-name'] || ''); } catch { deny('文件名编码无效。'); }
+  return safeFileName(name);
+}
+function safeFileName(name) {
+  if (typeof name !== 'string' || !name || name.length > 200 || /[<>:"/\\|?*\u0000-\u001f]/.test(name) || /[ .]$/.test(name) ||
+      /^(?:con|aux|prn|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) deny('请使用有效的本地文件名。');
+  return name;
+}
+function compileRecord(bytes, name) {
+  const options = { fileName: name, localMediaReferences: true };
+  switch (path.extname(name).toLowerCase()) {
+    case '.docx': return compileDocxBuffer(bytes, options);
+    case '.pdf': return compilePdfBuffer(bytes, options);
+    default: return compileTextBuffer(bytes, options);
+  }
+}
+function edits(body) {
+  if (typeof body.title !== 'string' || typeof body.keywords !== 'string' || !Array.isArray(body.rows) ||
+      !body.rows.every(row => Array.isArray(row) && row.length === 6 && row.every(value => typeof value === 'string'))) {
+    deny('请检查标题、关键词和六列材料表。');
+  }
+  return { title: body.title, keywords: body.keywords, rows: body.rows };
+}
+function credentials(value) {
+  if (!value || typeof value.account !== 'string' || !value.account.trim() ||
+      typeof value.password !== 'string' || !value.password) deny('请输入账号与密码，或使用已保存的凭据。');
+  return { account: value.account.trim(), password: value.password };
+}
+function publicChallenge(value) {
+  return { mfaRequired: true, email: value.email || '', isVerifyCodeSend: Boolean(value.isVerifyCodeSend) };
+}
+function publishFailure(error) {
+  const descriptions = [
+    [/editable draft/i, '目标页未通过实验 ID 或可编辑性校验。'],
+    [/new page and its book/i, '无法核对新建页的页码与记录本，请先查看所选记录本。'],
+    [/readback title or keywords/i, '回读标题或关键词与预览不一致。'],
+    [/readback materials/i, '材料表回读不一致，请核对列标题和单元格。'],
+    [/readback editor/i, '正文回读不一致，请核对步骤、结果、表格边线、字体、链接和图片。'],
+    [/readback attachments/i, '附件回读不完整，请核对原附件和本次上传的文件。'],
+    [/readback module|target modules|existing module|mount/i, '模块标识或顺序未通过核验，请在鹰谷查看实际草稿。'],
+    [/partial|incomplete|changed|reconcil|unconfirmed|before retry/i, '保存状态不确定，请先核对鹰谷草稿，避免重复写入。'],
+  ];
+  const match = error instanceof PublicationError && descriptions.find(([pattern]) => pattern.test(error.message));
+  return match ? match[1] : '上传或回读核验失败。请在鹰谷核对目标页和附件后再操作。';
+}
+async function login(session, answer, resend = false) {
+  try {
+    const result = resend ? await session.resendMfa() : await session.login(answer);
+    return result?.mfaRequired ? result : null;
+  } catch (error) {
+    if (error.challenge?.mfaRequired) return error.challenge;
+    if (error instanceof AuthError) throw error;
+    deny('登录未完成。请检查账号、密码、验证码和站点连接。', 401);
+  }
+}
+function targetOptions(target) {
+  if (target?.type === 'number' && typeof target.value === 'string' && target.value.trim()) return { expNum: target.value.trim() };
+  if (['draft', 'new'].includes(target?.type)) {
+    if (!target.value) return null;
+    return target.type === 'draft' ? { expId: target.value } : { createNewPage: true, bookId: target.value };
+  }
+  deny('请选择目标并填写实验页码。');
+}
+
+export async function startGuiServer({
+  workRoot = fileURLToPath(new URL('..', import.meta.url)), store = createCredentialStore(), aiFactory = createLocalAiAssistant,
+  localAppData = process.env.LOCALAPPDATA,
+  sessionFactory = createAuthSession, publish = publishDocxHeadless, targets = listTargets, connection = {},
+} = {}) {
+  const secret = randomBytes(32).toString('hex');
+  const expected = Buffer.from(secret);
+  let origin, directory, current, selection, pending, testedConnection, aiController, busy = false;
+  let template = null, customRules, rulesLoaded;
+  const overridePath = localAppData && path.join(localAppData, 'InELNAssistant', 'agent-override.md');
+  const defaultRules = await readFile(defaultRulesFile, 'utf8');
+  const attachments = new Map();
+  async function rulesState() {
+    if (!rulesLoaded) rulesLoaded = (async () => {
+      if (!overridePath) return;
+      try { customRules = await readFile(overridePath, 'utf8'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    })().catch(error => { rulesLoaded = undefined; throw error; });
+    await rulesLoaded;
+    return { rules: customRules ?? defaultRules, custom: customRules != null, defaultRules };
+  }
+  async function changeRules(body) {
+    await rulesState();
+    const value = body.reset === true ? null : body.rules;
+    if (body.reset !== true && (typeof value !== 'string' || !value.trim() || value.length > 65536)) deny('规范必须为 1 至 65536 字的文本。');
+    if (body.saveLocal === true) {
+      if (!overridePath) deny('未配置本机 LOCALAPPDATA，无法保存本机规范。');
+      if (value === null) await rm(overridePath, {force:true});
+      else {
+        await mkdir(path.dirname(overridePath), {recursive:true});
+        const tmp = overridePath + '.' + randomUUID() + '.tmp';
+        try {
+          await writeFile(tmp, value, {flag:'wx', mode:0o600});
+          await rename(tmp, overridePath);
+        } finally { await rm(tmp, {force:true}); }
+      }
+    }
+    customRules = value;
+    return rulesState();
+  }
+  function previewBlocks(bundle) {
+    const blocks = bundleToBlocks(bundle);
+    // The bundle already carries the image bytes once.
+    blocks.media = blocks.media.map(({base64, ...descriptor}) => descriptor);
+    return blocks;
+  }
+  function state(blocks) {
+    if (!current) return {current:false, template};
+    blocks ??= previewBlocks(current.bundle);
+    return {current:true, name:current.name, bundle:current.bundle, blocks, canUndo:current.undo.length > 0,
+      history:current.history, template, attachments:[...attachments].map(([id, file]) => ({id,name:path.basename(file)}))};
+  }
+  function remember() {
+    current.undo.push(current.bundle);
+    if (current.undo.length > 30) current.undo.shift();
+    selection = pending = null;
+  }
+  function applyForm(input) {
+    if (!input) return;
+    const {title, keywords, rows} = edits(input);
+    if (title === current.bundle.metadata.title && keywords === current.bundle.metadata.keywords &&
+        isDeepStrictEqual(rows,current.bundle.materialsRows)) return;
+    remember();
+    current.bundle = {...current.bundle, metadata:{...current.bundle.metadata,title,keywords}, materialsRows:rows};
+  }
+  async function stage(name) {
+    if (!directory) directory = await mkdtemp(path.join(workRoot, '.ineln-work-'));
+    const id = randomUUID();
+    const folder = path.join(directory, id);
+    await mkdir(folder);
+    return {id, folder, filename:path.join(folder, name)};
+  }
+  async function replaceSource(bundle, filename, name) {
+    const blocks = previewBlocks(bundle);
+    const previous = [current?.filename, ...attachments.values()].filter(Boolean);
+    current = {bundle, filename, name, history:[], undo:[]};
+    selection = pending = null;
+    attachments.clear();
+    for (const file of previous) {
+      try { await rm(path.dirname(file), { recursive: true, force: true }); }
+      catch { /* A locked old staging folder will be retried when the session closes. */ }
+    }
+    return state(blocks);
+  }
+  async function importText(body) {
+    if (typeof body.text !== 'string' || !body.text.trim()) deny('请先输入实验流水账。');
+    const name = safeFileName(body.fileName ?? '实验流水账.txt');
+    if (!/\.(?:md|txt)$/i.test(name)) deny('粘贴记录的文件名应为 .txt 或 .md。');
+    const bundle = compileTextBuffer(body.text, {fileName:name});
+    const {folder,filename} = await stage(name);
+    try { await writeFile(filename, body.text, {flag:'wx',mode:0o600}); }
+    catch (error) { await rm(folder,{recursive:true,force:true}); throw error; }
+    return replaceSource(bundle, filename, name);
+  }
+  async function receiveFile(req, kind) {
+    const name = uploadName(req);
+    if (kind !== 'attachment' && !/\.(?:docx|pdf|txt|md)$/i.test(name)) deny('请选择 Word、PDF、TXT 或 Markdown 文件。');
+    const {id, folder, filename} = await stage(name);
+    let size = 0;
+    const limit = kind === 'attachment' ? 512 * MiB : 256 * MiB;
+    try {
+      const limiter = new Transform({ transform(chunk, encoding, callback) {
+        size += chunk.length;
+        callback(size > limit ? new GuiError('文件超过单次导入限制。', 413) : null, chunk);
+      } });
+      await pipeline(req, limiter, createWriteStream(filename, { flags: 'wx', mode: 0o600 }));
+      const stamp = Number(req.headers['x-last-modified']);
+      if (stamp > 0 && Number.isFinite(stamp)) {
+        await utimes(filename, new Date(), new Date(stamp));
+      }
+      if (kind === 'attachment') {
+        attachments.set(id, filename);
+        return { id, name, size };
+      }
+      const bundle = compileRecord(await readFile(filename), name);
+      if (kind === 'template') {
+        const doc = bundleToBlocks(bundle);
+        const blocks = [...doc.procedureBlocks, ...doc.resultsBlocks];
+        const summary = extractTemplateSummary(bundle, name);
+        template = {name, summary, headingCount:blocks.filter(b => b.kind === 'heading').length,
+          tableCount:blocks.filter(b => b.kind === 'table').length};
+        await rm(folder, { recursive:true, force:true });
+        return template;
+      }
+      return await replaceSource(bundle, filename, name);
+    } catch (error) {
+      await rm(folder, { recursive: true, force: true });
+      if (error instanceof GuiError) throw error;
+      deny(kind === 'attachment' ? '无法读取附件。' : '无法导入文档，请确认格式有效且未加密。');
+    }
+  }
+  async function finish(job) {
+    const { shared, body, options } = job;
+    if (!options) {
+      let result;
+      try { result = await targets(shared); } catch (error) {
+        if (error instanceof AuthError) throw error;
+        if (shared.client) deny('Cookie 无法读取鹰谷记录本，请核对站点连接并重新粘贴当前会话的 Cookie。', 401);
+        deny('读取记录本或草稿失败，请检查登录状态。', 502);
+      }
+      if (result.mfaRequired) {
+        if (!shared.authSession) deny('会话已过期，请重新登录。', 401);
+        pending = {...job, challenge:result};
+        return publicChallenge(result);
+      }
+      const drafts = result.drafts.filter(draft => !/^(已签署?|已锁定|已归档|signed|locked|archived)$/i.test(draft.status?.trim()));
+      if (job.testConnection) {
+        testedConnection = shared;
+        return { connected: true, bookCount: result.books.length, draftCount: drafts.length };
+      }
+      selection = { shared, type: body.target.type, ids: new Set((body.target.type === 'draft' ? drafts : result.books)
+        .map(item => String(body.target.type === 'draft' ? item.expId : item.bookId))) };
+      testedConnection = shared;
+      return { selectTarget: true, books: result.books, drafts };
+    }
+    applyForm(body);
+    const bundle = current.bundle;
+    const result = await publish({ ...shared, ...options, bundle, title: bundle.metadata.title, keywords: bundle.metadata.keywords,
+      attachDocx: body.attachDocx === true, originalDocxPath: current.filename,
+      attachSource: body.attachSource === true, originalSourcePath: current.filename,
+      extraAttachmentPaths: body.attachmentIds.map(id => attachments.get(id)), verify: true });
+    if (result.mfaRequired || !result.verified) deny('发布未取得完整回读。请在鹰谷核对目标草稿和附件后再操作。', 409);
+    testedConnection = shared;
+    return { published: true, report: result };
+  }
+  function moveBlock(body) {
+    if (!['procedure','results'].includes(body.section) || !/^[PR][1-9]\d*$/.test(body.blockId)) deny('请选择有效的区块和目标章节。');
+    const doc = bundleToBlocks(current.bundle);
+    const from = [doc.procedureBlocks,doc.resultsBlocks].find(list => list.some(b => b.id === body.blockId));
+    if (!from) deny('此区块已变更，请刷新后选择。',409);
+    applyForm(body.edits);
+    doc.metadata = current.bundle.metadata;
+    doc.materialsRows = current.bundle.materialsRows;
+    const to = body.section === 'results' ? doc.resultsBlocks : doc.procedureBlocks;
+    if (from === to) return state();
+    const [block] = from.splice(from.findIndex(b => b.id === body.blockId),1);
+    to.push(block);
+    const result = blocksToBundle(doc,current.bundle);
+    remember();
+    current.bundle = result.bundle;
+    return {...state(),warnings:result.warnings};
+  }
+  async function streamAi(body, res, chat) {
+    const controller = new AbortController();
+    const {signal} = controller;
+    const assistant = aiFactory(body.ai);
+    const structure = !chat && body.mode === 'structure';
+    const message = typeof body.message === 'string' && body.message.trim();
+    const scope = body.scope ?? 'all';
+    const ids = body.targetBlockIds ?? [];
+    if (chat && (!message || !['all','procedure','results','materials'].includes(scope) ||
+        !Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[PR][1-9]\d*$/.test(id)))) deny('请核对对话内容、作用域与目标块编号。');
+    if (!chat && body.mode && !['structure','polish'].includes(body.mode)) deny('未知的整理模式。');
+    const context = chat || structure ? {agentRules:(await rulesState()).rules,referenceTemplate:template?.summary ?? ''} : {};
+    applyForm(body.edits);
+    selection = pending = null;
+    aiController = controller;
+    const disconnect = () => controller.abort();
+    res.once('close', disconnect);
+    res.writeHead(200, {'Content-Type':'application/x-ndjson; charset=utf-8'});
+    res.flushHeaders();
+    let recorded = false;
+    function commit(bundle) {
+      if (!bundle || isDeepStrictEqual(bundle,current.bundle)) return;
+      if (!recorded) { remember(); recorded = true; }
+      current.bundle = bundle;
+    }
+    async function send(event) {
+      if (res.destroyed || res.writableEnded || signal.aborted) return;
+      if (!chat && !structure && event.type === 'batch_done') commit(event.bundle);
+      if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', {signal});
+    }
+    let terminal;
+    try {
+      const options = {...context, signal, onProgress:send};
+      let result;
+      if (chat) result = await assistant.chatRevise(current.bundle, {...options,history:current.history,message,scope,targetBlockIds:ids});
+      else if (structure) result = await assistant.structureDetailed(current.bundle, {...options,supplementalNotes:body.supplementalNotes ?? ''});
+      else result = await assistant.organizeDetailed(current.bundle, options);
+      if (signal.aborted) terminal = {type:'cancelled'};
+      else {
+        commit(result.bundle);
+        const {reply, explanation, notes, warnings, appliedCount, summary} = result;
+        if (structure || chat) {
+          const content = [reply || explanation, ...(notes || []), ...(warnings || [])].filter(Boolean).join('\n');
+          current.history = [...current.history, ...(chat ? [{role:'user',content:message}] : []), {role:'assistant',content}];
+        }
+        terminal = {type:'done', ...state(), reply, explanation, notes, warnings, appliedCount, summary};
+      }
+    } catch (error) {
+      terminal = signal.aborted ? {type:'cancelled'} :
+        {type:'error', message:error instanceof AiError ? error.message : '本地 AI 整理失败，已保留完成的批次。'};
+    } finally {
+      aiController = null;
+      res.off('close', disconnect);
+      if (!res.destroyed) res.end(JSON.stringify(terminal.type === 'done' ? terminal : {...terminal,...state()}) + '\n');
+    }
+  }
+  async function action(route, req, res) {
+    if (route === '/api/import') return receiveFile(req, 'source');
+    if (route === '/api/template') return receiveFile(req, 'template');
+    if (route === '/api/attachment') {
+      if (!current) deny('请先导入实验记录。');
+      return receiveFile(req, 'attachment');
+    }
+    const body = await jsonBody(req);
+    if (route === '/api/import-text') return importText(body);
+    if (route === '/api/template/clear') { template = null; return {template}; }
+    if (route === '/api/attachment/remove') {
+      const filename = attachments.get(body.id);
+      if (!filename) deny('本地附件选择已失效。');
+      await rm(filename, {force:true});
+      attachments.delete(body.id);
+      pending = selection = null;
+      return {removed:true};
+    }
+    if (route === '/api/agent-rules') return changeRules(body);
+    if (route === '/api/credentials/status') return { saved: await store.has() };
+    if (route === '/api/credentials/save') {
+      const value = credentials(body);
+      const previous = await store.load();
+      if (previous?.mfaKey && previous.account === value.account) value.mfaKey = previous.mfaKey;
+      await store.save(value);
+      selection = pending = testedConnection = null;
+      return { saved: true };
+    }
+    if (route === '/api/credentials/clear') {
+      await store.clear();
+      selection = pending = testedConnection = null;
+      return { saved: false };
+    }
+    if (route === '/api/models') return { models: await aiFactory(body.ai).listModels() };
+    if (!current && !['/api/auth/test','/api/mfa','/api/mfa/resend'].includes(route)) deny('请先导入实验记录。');
+    if (route === '/api/organize-stream' || route === '/api/ai/chat-stream') return streamAi(body, res, route === '/api/ai/chat-stream');
+    if (route === '/api/blocks/move') return moveBlock(body);
+    if (route === '/api/bundle/undo') {
+      applyForm(body.edits);
+      const previous = current.undo.pop();
+      if (!previous) deny('当前没有可撤销的修改。',409);
+      current.bundle = previous;
+      pending = selection = null;
+      return state();
+    }
+    if (route === '/api/organize') {
+      const bundle = await aiFactory(body.ai).organize(current.bundle);
+      if (!isDeepStrictEqual(current.bundle,bundle)) { remember(); current.bundle = bundle; }
+      selection = pending = null;
+      return { bundle: current.bundle };
+    }
+    if (route === '/api/mfa' || route === '/api/mfa/resend') {
+      const resend = route.endsWith('/resend');
+      if (!pending || (!resend && !/^\d{4}$/.test(body.code))) deny('请输入本次登录的四位邮箱验证码。');
+      const job = pending;
+      if (resend) job.challenge = {};
+      const challenge = await login(job.shared.authSession, { mfaCodeInfo: { ...job.challenge.codeInfo, code: body.code } }, resend);
+      if (challenge) { job.challenge = challenge; return publicChallenge(challenge); }
+      pending = null;
+      return finish(job);
+    }
+    const testConnection = route === '/api/auth/test';
+    if (!testConnection && route !== '/api/publish') deny('请求路径无效。', 404);
+    pending = null;
+    if (body.cookieHeader != null && typeof body.cookieHeader !== 'string') deny('Cookie 格式无效。');
+    const cookie = body.cookieHeader?.trim();
+    if (cookie && body.credentials) deny('请在浏览器 Cookie 与账号密码中选择一种登录方式。');
+    const prior = selection;
+    selection = null;
+    let options;
+    if (!testConnection) {
+      edits(body);
+      if (!Array.isArray(body.attachmentIds) || new Set(body.attachmentIds).size !== body.attachmentIds.length ||
+          !body.attachmentIds.every(id => attachments.has(id))) deny('附件选择已失效。');
+      options = targetOptions(body.target);
+      if (options && body.target.type !== 'number') {
+        if (prior?.type !== body.target.type || !prior.ids.has(String(body.target.value))) deny('请重新读取并选择目标。');
+        return finish({ shared: prior.shared, body, options });
+      }
+    }
+    const job = { body:{...body, credentials:undefined, cookieHeader:undefined}, options, testConnection };
+    if (body.useTestedSession && !body.credentials && !cookie) {
+      if (!testedConnection) deny('上次连接已失效，请重新测试登录连接。', 401);
+      return finish({...job, shared:testedConnection});
+    }
+    testedConnection = null;
+    if (cookie) {
+      let client;
+      try { client = createInElnClient({...connection,cookieHeader:cookie}); }
+      catch { deny('Cookie 格式无效，请粘贴完整的浏览器 Cookie。', 401); }
+      return finish({...job, shared:{...connection,client}});
+    }
+    const useStore = !body.credentials;
+    const saved = useStore ? await store.load() : null;
+    const value = useStore ? saved : credentials(body.credentials);
+    if (!value) deny('请输入账号与密码，或先保存本机凭据。');
+    const session = sessionFactory({ ...connection, credentials: value,
+      onMfaKey: async mfaKey => { if (useStore) await store.save({ ...value, mfaKey }); } });
+    job.shared = {...connection,authSession:session};
+    const challenge = await login(session);
+    if (challenge) { pending = { ...job, challenge }; return publicChallenge(challenge); }
+    return finish(job);
+  }
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', csp);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    const json = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data)); };
+    try {
+      if (req.headers.host !== origin.slice(7) || (req.headers.origin !== undefined && req.headers.origin !== origin)) deny('仅接受本机工作台请求。', 403);
+      if (!/^\/(?!\/)/.test(req.url)) deny('请求路径无效。', 404);
+      const url = new URL(req.url, origin);
+      const asset = assets.get(url.pathname);
+      if (req.method === 'GET' && asset) {
+        if (url.pathname === '/' && !sameToken(url.searchParams.get('token'), expected)) deny('启动令牌无效，请重新打开助手。', 403);
+        const source = await readFile(path.join(uiDir, asset[0]));
+        res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' });
+        return res.end(source);
+      }
+      if (!url.pathname.startsWith('/api/')) deny('请求路径无效。', 404);
+      if (req.method === 'GET' && ['/api/agent-rules','/api/workbench'].includes(url.pathname)) {
+        if (!sameToken(req.headers['x-local-token'], expected)) deny('本机令牌无效。',403);
+        return json(200,url.pathname === '/api/agent-rules' ? await rulesState() : state());
+      }
+      if (req.method !== 'POST') deny('请求方法无效。', 405);
+      if (req.headers.origin !== origin || !sameToken(req.headers['x-local-token'], expected)) deny('本机令牌或请求来源无效。', 403);
+      if (url.pathname === '/api/organize/cancel') {
+        // Capture the job before reading the request, so a late cancellation cannot abort its successor.
+        const active = aiController;
+        await jsonBody(req);
+        active?.abort();
+        return json(200, {cancelled:Boolean(active)});
+      }
+      if (busy) deny('上一项操作尚未完成。', 409);
+      busy = true;
+      try {
+        const result = await action(url.pathname, req, res);
+        if (!res.headersSent && !res.destroyed) json(200, result);
+      }
+      finally { busy = false; }
+    } catch (error) {
+      const route = req.url.split('?')[0];
+      const fallback = route === '/api/publish' || route === '/api/mfa'
+        ? publishFailure(error)
+        : route.startsWith('/api/credentials/') ? '无法访问当前 Windows 用户的加密凭据。'
+        : ['/api/models', '/api/organize'].includes(route) ? '本地 AI 请求失败，请检查私网地址、模型设置和返回格式。' : '本机操作失败。';
+      if (!res.headersSent && !res.destroyed) json(error instanceof AuthError ? 401 : error instanceof GuiError ? error.status : 400,
+        {error:error instanceof GuiError || error instanceof AuthError || error instanceof AiError ? error.message : fallback});
+    }
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const port = server.address().port;
+  origin = 'http://127.0.0.1:' + port;
+  return {
+    ready: true, url: origin + '/?token=' + secret, port,
+    async close() {
+      aiController?.abort();
+      await new Promise(resolve => server.close(resolve));
+      if (directory) await rm(directory, { recursive: true, force: true });
+      current = selection = pending = testedConnection = null;
+      attachments.clear();
+    },
+  };
+}
+
+export async function openWorkbench(url, {platform = process.platform, env = process.env, launch = spawn} = {}) {
+  const candidates = [];
+  if (platform === 'win32') {
+    for (const browser of [['Microsoft','Edge','msedge.exe'], ['Google','Chrome','chrome.exe']]) {
+      for (const root of new Set([env['ProgramFiles(x86)'], env.ProgramFiles, env.LOCALAPPDATA].filter(Boolean))) {
+        candidates.push([path.join(root,browser[0],browser[1],'Application',browser[2]), ['--app=' + url]]);
+      }
+    }
+    candidates.push(['rundll32.exe',['url.dll,FileProtocolHandler',url]]);
+  } else candidates.push([platform === 'darwin' ? 'open' : 'xdg-open',[url]]);
+  for (const [file, args] of candidates) {
+    try {
+      const child = launch(file, args, {detached:true, stdio:'ignore',windowsHide:true});
+      await once(child,'spawn');
+      child.unref();
+      return true;
+    } catch { /* The next candidate can handle the same loopback URL. */ }
+  }
+  return false;
+}
+
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  const app = await startGuiServer();
+  process.stdout.write(JSON.stringify({ ready: true, url: app.url, port: app.port }) + '\n');
+  let closing = false;
+  const stop = async () => {
+    if (closing) return;
+    closing = true;
+    process.stdin.pause();
+    await app.close();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  if (process.argv.includes('--launcher')) {
+    process.stdin.once('data', stop);
+    process.stdin.once('end', stop);
+    process.stdin.resume();
+  } else if (process.argv.includes('--open') && !await openWorkbench(app.url)) {
+    process.stderr.write('无法自动打开浏览器，请在本机浏览器打开上方 url。\n');
+  }
+}

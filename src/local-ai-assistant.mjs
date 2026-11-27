@@ -1,0 +1,668 @@
+import { lookup } from 'node:dns/promises';
+import { readFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
+import http from 'node:http';
+import https from 'node:https';
+import { isIPv4, isIPv6 } from 'node:net';
+
+export class AiError extends Error {
+  constructor(message, code = 'AI_ERROR') { super(message); this.name = 'AiError'; this.code = code; }
+}
+const forbiddenTarget = () => new AiError('AI 服务必须使用允许的本机或局域网地址。');
+const networkError = () => new AiError('无法连接局域网 AI 服务或连接已中断，请检查服务地址。');
+const cancelled = () => new AiError('已停止整理，已完成的修改已保留。', 'ABORTED');
+
+export function isPrivateAiAddress(address) {
+  if (address === '::1') return true;
+  if (!isIPv4(address)) return false;
+  const [a, b] = address.split('.').map(Number);
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function apiBase(raw) {
+  // Check the authority before WHATWG URL normalizes integer, hex and octal IPv4 spellings.
+  const match = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::[0-9]+)?(\/[a-z0-9_./-]*)?$/i.exec(raw);
+  if (!match) throw forbiddenTarget();
+  const hostname = match[1].toLowerCase();
+  const labels = hostname.split('.');
+  const named = labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
+    (labels.length === 1 || labels.at(-1) === 'local') && !/^(?:0x[0-9a-f]+|\d+)$/i.test(hostname);
+  let url;
+  try { url = new URL(raw); } catch { throw forbiddenTarget(); }
+  if (url.hostname !== hostname || (hostname !== '[::1]' && !isPrivateAiAddress(hostname) && !named)) {
+    throw forbiddenTarget();
+  }
+  let prefix = url.pathname.replace(/\/+$/, '');
+  if (!prefix.endsWith('/v1')) prefix += '/v1';
+  url.pathname = prefix + '/';
+  return url;
+}
+
+async function pinAddress(host, resolve) {
+  if (isPrivateAiAddress(host)) return {address: host, family: isIPv6(host) ? 6 : 4};
+  let records;
+  try { records = await resolve(host, {all: true, verbatim: true}); }
+  catch { throw networkError(); }
+  if (!Array.isArray(records) || !records.length || records.some(record =>
+    !record || !isPrivateAiAddress(record.address) ||
+    record.family !== (isIPv6(record.address) ? 6 : 4))) throw forbiddenTarget();
+  return records[0];
+}
+
+const maxResponse = 4 * 1024 * 1024;
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta) {
+  const headers = {Accept: payload ? 'text/event-stream, application/json' : 'application/json'};
+  if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+  const body = payload === undefined ? null : Buffer.from(JSON.stringify(payload));
+  if (body) {
+    headers['Content-Type'] = 'application/json';
+    headers['Content-Length'] = body.length;
+  }
+  const response = await new Promise((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http;
+    // Keep the original Host/TLS name. The socket's lookup always returns the verified address.
+    // Native http(s) never follows a redirect. Every 3xx is treated as redirect: 'error'.
+    const request = transport.request(url, {
+      headers, method: body ? 'POST' : 'GET', agent: false, family: pinned.family,
+      autoSelectFamily: false, signal,
+      lookup: (_host, _options, callback) => callback(null, pinned.address, pinned.family),
+    }, resolve);
+    request.on('error', reject);
+    request.end(body);
+  });
+  refresh();
+  try {
+    if (response.statusCode !== 200) throw new AiError(response.statusCode === 404
+      ? '未找到 AI 模型或接口，请检查模型名和 API 地址。'
+      : '局域网 AI 服务返回 HTTP ' + response.statusCode + '，请检查服务设置。');
+    const stream = delta && /^text\/event-stream\b/i.test(response.headers['content-type'] || '');
+    response.setEncoding('utf8');
+    let pending = '';
+    async function line(value) {
+      if (!value.startsWith('data:')) return;
+      const data = value.slice(5).trim();
+      if (data === '[DONE]') return true;
+      const parsed = parseJson(data);
+      if (parsed?.error) throw new AiError('AI 推理服务报告错误，请检查模型是否已加载。');
+      if (!parsed) return null;
+      await delta(parsed.choices?.[0]?.delta ?? {});
+    }
+    for await (const chunk of response) {
+      refresh();
+      pending += chunk;
+      if (stream) {
+        let end;
+        while ((end = pending.indexOf('\n')) >= 0) {
+          const done = await line(pending.slice(0, end));
+          if (done === true) return true;
+          if (done === null) return null;
+          pending = pending.slice(end + 1);
+        }
+      }
+      if (pending.length > maxResponse) return null;
+    }
+    if (!stream) {
+      const parsed = parseJson(pending);
+      if (parsed?.error) throw new AiError('AI 服务报告错误，请检查模型和服务配置。');
+      return parsed;
+    }
+    if (pending && await line(pending) === null) return null;
+    return true;
+  } finally { response.destroy(); }
+}
+
+const entities = {amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'"};
+function plain(text) {
+  return text.replace(/&(amp|lt|gt|quot|#39);/g, (_, entity) => entities[entity]);
+}
+function escapeText(text) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// Record editable text offsets only in well-formed compiler fragments. Tables, images,
+// attributes and other bundle fields never enter the request or response mapping.
+function proseFields(html, field) {
+  const token = /<\/?([a-z][a-z0-9]*)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>|([^<]+)/giy;
+  const stack = [];
+  const fields = [];
+  let match;
+  let end = 0;
+  while ((match = token.exec(html))) {
+    end = token.lastIndex;
+    if (match[1]) {
+      const tag = match[1].toLowerCase();
+      if (match[0].startsWith('</')) {
+        if (stack.pop() !== tag) return [];
+      } else if (!/^(?:img|br|hr|wbr)$/.test(tag) && !match[0].endsWith('/>')) stack.push(tag);
+    } else if (match[2].trim() && stack.length && stack.every(tag => /^(?:p|span|h[1-6]|li|ol|ul|b|i|em|strong)$/.test(tag))) {
+      const text = plain(match[2]);
+      if (!/media[/\\]/i.test(text)) fields.push({field, start: match.index, end, text});
+    }
+  }
+  return end === html.length && !stack.length ? fields : [];
+}
+
+function editableFields(bundle) {
+  const fields = [];
+  for (const field of ['title', 'keywords']) {
+    const text = bundle?.metadata?.[field];
+    if (typeof text === 'string' && text.trim() && !/media[/\\]/i.test(text)) fields.push({field, text});
+  }
+  for (const field of ['procedureHtml', 'resultsHtml']) {
+    if (typeof bundle[field] === 'string') fields.push(...proseFields(bundle[field], field));
+  }
+  return fields;
+}
+
+const groupName = {title:'标题与关键词', keywords:'标题与关键词', procedureHtml:'实验步骤', resultsHtml:'实验结果'};
+const numberTokens = text => text.match(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/gi)?.join('|');
+const batchSize = 1200;
+
+// Split a long text node at a sentence or word boundary when possible. Offsets refer to
+// the original node so emitting an intermediate bundle cannot displace a later edit.
+function batchesFor(entries) {
+  const batches = [];
+  let batch;
+  for (const entry of entries) {
+    entry.parts = [];
+    for (let start = 0; start < entry.text.length;) {
+      let end = Math.min(start + batchSize, entry.text.length);
+      if (end < entry.text.length) {
+        const tail = entry.text.slice(start + 800, end);
+        const boundary = Math.max(...['。','！','？','；','\n',' '].map(c => tail.lastIndexOf(c)));
+        if (boundary >= 0) end = start + 800 + boundary + 1;
+        if (/[\uD800-\uDBFF]/.test(entry.text[end-1])) end--;
+      }
+      const text = entry.text.slice(start,end);
+      const part = {entry, text, result:text};
+      entry.parts.push(part);
+      const section = groupName[entry.field];
+      if (!batch || batch.section !== section || batch.parts.length >= 6 || batch.size + text.length > batchSize) {
+        batch = {section, parts:[], size:0};
+        batches.push(batch);
+      }
+      batch.parts.push(part);
+      batch.size += text.length;
+      start = end;
+    }
+    if (entry.parts.length > 1) entry.numbers = numberTokens(entry.text);
+  }
+  return batches;
+}
+
+function snapshot(bundle, entries) {
+  const result = {...bundle, metadata:{...bundle.metadata}};
+  const offsets = {procedureHtml:0, resultsHtml:0};
+  const fragments = {procedureHtml:[], resultsHtml:[]};
+  for (const {field, start, end, text, parts} of entries) {
+    const next = parts.map(part => part.result).join('');
+    if (next === text) continue;
+    if (start === undefined) result.metadata[field] = next;
+    else {
+      fragments[field].push(bundle[field].slice(offsets[field], start), escapeText(next));
+      offsets[field] = end;
+    }
+  }
+  for (const field of Object.keys(fragments)) {
+    if (fragments[field].length) result[field] = fragments[field].join('') + bundle[field].slice(offsets[field]);
+  }
+  return result;
+}
+
+function firstJson(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
+  const start = text.search(/[[{]/);
+  if (start < 0) return null;
+  let depth = 0, inString = false, escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === '[' || c === '{') depth++;
+    else if ((c === ']' || c === '}') && --depth === 0) return parseJson(text.slice(start,i+1));
+  }
+  return null;
+}
+
+function unpack(raw, size) {
+  const object = firstJson(raw);
+  const list = Array.isArray(object) ? object : object?.items ?? object?.texts;
+  if (!Array.isArray(list)) return null;
+  if (list === object?.texts || list.some(item => typeof item === 'string')) return list.length === size ? list : null;
+  const byId = new Map();
+  for (const item of list) {
+    if (!Number.isInteger(item?.id) || item.id < 0 || item.id >= size) continue;
+    byId.set(item.id, byId.has(item.id) ? null : item.text);
+  }
+  return Array.from({length:size}, (_, id) => byId.get(id));
+}
+
+function invalidEdit(text, original, apiKey) {
+  if (typeof text !== 'string' || !text.trim()) return '缺少对应编号的有效文本';
+  if (text.length > original.length * 4 + 1024) return '修订内容超过长度限制';
+  if (/media[/\\]/i.test(text) || /<\/?[a-z][^>]*>|<!--|<!doctype/i.test(text)) return '包含图片路径或 HTML 标记';
+  if (numberTokens(text) !== numberTokens(original)) return '数值或数字格式发生改变';
+  if (apiKey && text.includes(apiKey)) return '包含访问凭据信息';
+  return '';
+}
+
+// Retain only the visible answer. Carry incomplete tag prefixes across network chunks,
+// so even a split opening tag cannot expose reasoning in an activity preview.
+function collectReply(report, apiKey) {
+  let visible = '', tail = '', thinking = false, chars = 0, prevPhase, last = 0, oversized = false;
+  function preview() {
+    // Decode even an unfinished JSON string; keep incomplete escape sequences private
+    // until enough bytes arrive to display the actual character.
+    const start = visible.lastIndexOf('"text"');
+    if (start < 0) return '';
+    const match = /^"text"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(visible.slice(start));
+    if (!match) return '';
+    const raw = match[1].replace(/\\u[0-9a-f]{0,3}$/i,'');
+    let text = parseJson('"' + raw + '"') || '';
+    if (apiKey) {
+      text = text.replaceAll(apiKey, '…');
+      // A delta may end halfway through the configured key.
+      for (let n = Math.min(apiKey.length-1,text.length); n > 0; n--) {
+        if (text.endsWith(apiKey.slice(0,n))) { text = text.slice(0,-n) + '…'; break; }
+      }
+    }
+    text = text.replace(/(?:Bearer\s+\S+|(?:password|cookie|api[_-]?key|token|secret)\s*[:=]\s*\S+)/gi, '…')
+      .replace(/\S+@\S+\.\S+/g, '…').replace(/<[^>]*>|[\x00-\x1f\x7f]/g, ' ');
+    return text.slice(-100);
+  }
+  async function activity(phase, force = false) {
+    const now = Date.now();
+    if (!force && phase === prevPhase && now - last < 150) return;
+    last = now;
+    prevPhase = phase;
+    await report({phase,chars,preview:phase === 'writing' ? preview() : ''});
+  }
+  function append(s) {
+    if (oversized || !s) return;
+    if (visible.length + s.length > maxResponse) { oversized = true; visible = ''; }
+    else visible += s;
+  }
+  async function delta(message) {
+    if (typeof message.reasoning_content === 'string' && message.reasoning_content) {
+      chars += message.reasoning_content.length;
+      await activity('thinking');
+    }
+    if (typeof message.content !== 'string' || !message.content) return;
+    chars += message.content.length;
+    let data = tail + message.content;
+    tail = '';
+    while (data) {
+      const tag = thinking ? '</think>' : '<think>';
+      const lower = data.toLowerCase();
+      const pos = lower.indexOf(tag);
+      if (pos >= 0) {
+        if (!thinking) append(data.slice(0, pos));
+        if (pos) await activity(thinking ? 'thinking' : 'writing');
+        thinking = !thinking;
+        if (thinking) await activity('thinking');
+        data = data.slice(pos + tag.length);
+      } else {
+        let n = Math.min(tag.length - 1, data.length);
+        while (n && !lower.endsWith(tag.slice(0,n))) n--;
+        tail = n ? data.slice(-n) : '';
+        const content = data.slice(0,data.length-n);
+        if (!thinking) append(content);
+        if (content) await activity(thinking ? 'thinking' : 'writing');
+        break;
+      }
+    }
+  }
+  return {delta, async finish() {
+    if (!thinking) append(tail);
+    if (prevPhase) await activity(prevPhase, true);
+    return oversized ? null : visible;
+  }};
+}
+
+const sections = ['procedure', 'results'];
+const blockFormat = '块格式为 {kind:"heading",level:3,text}、{kind:"paragraph",text}、{kind:"table",caption,columns,rows} 或 {kind:"figure",mediaPath,alt,caption}。表格和段落用纯文本；仅使用输入提供的图片路径。';
+const structureFormat = '按当前资料归类和排版。仅返回 JSON {explanation,title,keywords,materialsRows,procedure,results,notes}。title、keywords、explanation 为字符串；notes 是字符串数组，materialsRows 是六列字符串数组的数组。procedure 与 results 是块数组。分批时仅整理本批材料。';
+const chatFormat = '结合有编号的全部区块理解全文。回答问题时 patches 返回空数组。用户要求编辑时仅修改 scope 和 targetBlockIds 授权的部分。仅返回 JSON {reply,patches}。每个补丁 op 为 update_metadata(title/keywords)、update_materials(materialsRows)、replace_block(id,block)、insert_after(id,block)、insert_start(section,block)、delete_block(id)、move_block(id,toSection，可选 afterId)、replace_section(section,blocks)。section/toSection 仅为 procedure 或 results。';
+const dataError = () => new AiError('本地 AI 返回的结构或区块格式无效，请重试。');
+const expectText = s => { if (typeof s !== 'string') throw dataError(); return s; };
+function expectRows(rows) {
+  if (!Array.isArray(rows) || rows.some(r => !Array.isArray(r) || r.length !== 6 || r.some(s => typeof s !== 'string'))) throw dataError();
+  return rows;
+}
+function outputBlock(b) {
+  if (!b || typeof b !== 'object') throw dataError();
+  if (b.kind === 'heading' || b.kind === 'paragraph') {
+    const value = expectText(b.text);
+    if (!value.trim()) throw dataError();
+    return b.kind === 'heading' ? {kind:b.kind, level:b.level ?? 3, text:value} : {kind:b.kind, text:value};
+  }
+  if (b.kind === 'figure') return {kind:b.kind,mediaPath:expectText(b.mediaPath),alt:expectText(b.alt ?? ''),caption:expectText(b.caption ?? '')};
+  if (b.kind === 'table') {
+    if (!Array.isArray(b.columns) || !b.columns.length || !Array.isArray(b.rows) ||
+      b.rows.some(r => !Array.isArray(r) || !r.length || r.length>b.columns.length)) throw dataError();
+    return {kind:b.kind, caption:expectText(b.caption ?? ''),columns:b.columns.map(expectText),rows:b.rows.map(r=>r.map(expectText))};
+  }
+  throw dataError();
+}
+function structureBatches(doc, supplementalNotes) {
+  const items = [];
+  function splitText(item, key) {
+    const text = item[key];
+    if (!text.length) items.push(item);
+    for (let offset=0; offset<text.length;) {
+      let end=Math.min(text.length,offset+6000);
+      if (end<text.length) {
+        const tail=text.slice(end-1200,end);
+        const boundary=Math.max(...['。','！','？','；','\n',' '].map(c=>tail.lastIndexOf(c)));
+        if (boundary>=0) end-=tail.length-boundary-1;
+        if (/[\uD800-\uDBFF]/.test(text[end-1])) end--;
+        // Preserve a split measurement or sample label as one token.
+        const limit=Math.min(end+256,text.length);
+        while (end<limit && /[\w.+-]/.test(text[end-1]) && /[\w.+-]/.test(text[end])) end++;
+      }
+      items.push({...item,[key]:text.slice(offset,end)});
+      offset=end;
+    }
+  }
+  doc.materialsRows.forEach(row => items.push({section:'materials',row}));
+  for (const section of sections) for (const b of doc[section+'Blocks']) {
+    const item = {section,...b};
+    if (b.kind==='paragraph') splitText(item,'text');
+    else if (b.kind==='table' && JSON.stringify(b).length>12000) {
+      let rows=[], size=0, firstRow=1;
+      function flush() {
+        const split = {...item,rows};
+        if (item.cellFigures) {
+          split.cellFigures = item.cellFigures.filter(f=>f.row===0 && firstRow===1 || f.row>=firstRow && f.row<firstRow+rows.length)
+            .map(f=>({...f,row:f.row===0 ? 0 : f.row-firstRow+1}));
+        }
+        items.push(split);
+        firstRow+=rows.length; rows=[]; size=0;
+      }
+      for (const row of b.rows) {
+        const length=JSON.stringify(row).length;
+        if (rows.length && size+length>10000) flush();
+        rows.push(row); size+=length;
+      }
+      flush();
+    } else items.push(item);
+  }
+  if (supplementalNotes) splitText({section:'supplementalNotes',text:supplementalNotes},'text');
+  const batches = [[]];
+  let size=0;
+  for (const item of items) {
+    const length = JSON.stringify(item).length;
+    if (size && size+length>16000) { batches.push([]); size=0; }
+    batches.at(-1).push(item); size+=length;
+  }
+  return batches;
+}
+function numberedOutline(doc, targets, scope) {
+  const entries = sections.flatMap(section=>doc[section+'Blocks'].map(b=>({section, b})));
+  const materials = JSON.stringify(doc.materialsRows);
+  const compact = entries.reduce((n,{b})=>n+JSON.stringify(b).length, materials.length)>20000;
+  const sampleSize = Math.max(16,Math.min(160,Math.floor(16000 / Math.max(1,entries.length-targets.size+doc.materialsRows.length))));
+  const lines = ['[Title/Keywords] '+JSON.stringify({title:doc.metadata.title,keywords:doc.metadata.keywords}),
+    '[Materials] '+(compact && scope!=='materials' ? doc.materialsRows.map(r=>r[0].slice(0,sampleSize)).join('、') : materials)];
+  for (const {section,b} of entries) {
+    const full = JSON.stringify(b);
+    const excerpt = b.kind==='figure' ? [b.mediaPath,b.alt,b.caption].join(' ') :
+      b.kind==='table' ? [b.caption,...b.columns,...(b.rows[0] ?? [])].join(' | ') : b.text;
+    const value = compact && !targets.has(b.id) && full.length>sampleSize
+      ? b.kind+' '+excerpt.slice(0,sampleSize)+(excerpt.length>sampleSize ? '…' : '') : full;
+    lines.push('['+b.id+'] '+section+' '+value);
+  }
+  return lines.join('\n');
+}
+function applyPatches(doc, patches, scope, targets) {
+  const warnings = [];
+  let appliedCount=0;
+  const eligibleSection = section => sections.includes(section) && (scope==='all' || scope===section);
+  function locate(id) {
+    for (const section of sections) {
+      const list = doc[section+'Blocks'], index = list.findIndex(b=>b.id===id);
+      if (index>=0) return {section,list,index};
+    }
+  }
+  for (const patch of patches) {
+    if (!patch || typeof patch!=='object') throw dataError();
+    const op = patch.op ?? patch.type;
+    const id = patch.id ?? patch.blockId ?? patch.targetId ?? (op==='insert_after' ? patch.afterId : undefined);
+    const at = typeof id==='string' ? locate(id) : null;
+    const section = patch.section, whole = !targets.size;
+    let ok = false;
+    if (op==='update_metadata' && whole && scope==='all') {
+      const meta = patch.metadata ?? patch;
+      const keys = ['title','keywords'].filter(key=>Object.hasOwn(meta,key));
+      if (!keys.length) throw dataError();
+      ok = keys.some(key=>doc.metadata[key]!==meta[key]);
+      for (const key of keys) doc.metadata[key]=expectText(meta[key]);
+    } else if (op==='update_materials' && whole && (scope==='all' || scope==='materials')) {
+      const rows = expectRows(patch.materialsRows ?? patch.rows);
+      ok = !isDeepStrictEqual(doc.materialsRows, rows);
+      doc.materialsRows = rows;
+    } else if ((op==='insert_start' || op==='replace_section') && whole && eligibleSection(section)) {
+      if (op==='insert_start') doc[section+'Blocks'].unshift(outputBlock(patch.block));
+      else {
+        if (!Array.isArray(patch.blocks)) throw dataError();
+        doc[section+'Blocks'] = patch.blocks.map(outputBlock);
+      }
+      ok = true;
+    } else if (at && eligibleSection(at.section) && (whole || targets.has(id))) {
+      if (op==='delete_block') at.list.splice(at.index,1);
+      else if (op==='replace_block') {
+        const replacement = {...outputBlock(patch.block),id};
+        if (isDeepStrictEqual(replacement,at.list[at.index])) continue;
+        at.list[at.index] = replacement;
+      } else if (op==='insert_after') at.list.splice(at.index+1,0,outputBlock(patch.block));
+      else if (op==='move_block') {
+        const dest = patch.toSection ?? patch.to ?? section;
+        const anchor = patch.afterId == null ? null : locate(patch.afterId);
+        if (!eligibleSection(dest) || (patch.afterId != null && (!anchor || anchor.section!==dest || patch.afterId===id))) {
+          warnings.push('已忽略移至无效位置或超出选定范围的补丁。'); continue;
+        }
+        const [block] = at.list.splice(at.index,1);
+        const list=doc[dest+'Blocks'];
+        list.splice(anchor ? list.findIndex(b=>b.id===patch.afterId)+1 : list.length,0,block);
+      } else { warnings.push('已忽略未授权的编辑操作。'); continue; }
+      ok = true;
+    } else { warnings.push('已忽略超出选定范围或引用未知区块的补丁。'); continue; }
+    if (ok) appliedCount++;
+  }
+  return {appliedCount,warnings:[...new Set(warnings)]};
+}
+
+export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '', resolve = lookup} = {},
+  {idleTimeoutMs = 120000} = {}) {
+  const active = enabled === true && typeof baseUrl === 'string' && baseUrl.trim().length > 0;
+  async function api(resource, payload, external, delta) {
+    if (external?.aborted) throw cancelled();
+    const base = apiBase(baseUrl.trim());
+    if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey)) throw new AiError('AI API Key 格式错误。');
+    const controller = new AbortController();
+    const signal = external ? AbortSignal.any([external, controller.signal]) : controller.signal;
+    const timer = setTimeout(() => controller.abort(), idleTimeoutMs);
+    let abort;
+    // DNS lookup itself is not abortable; release the caller even if the resolver stalls.
+    const interrupted = new Promise((_,reject) => {
+      abort = () => reject(cancelled());
+      signal.addEventListener('abort', abort, {once:true});
+    });
+    try {
+      const pinned = await Promise.race([pinAddress(base.hostname.replace(/^\[|\]$/g, ''), resolve), interrupted]);
+      return await readResponse(new URL(resource, base), pinned, apiKey, payload, signal, () => timer.refresh(), delta);
+    } catch (error) {
+      if (external?.aborted) throw cancelled();
+      if (controller.signal.aborted) throw new AiError('局域网 AI 服务连续 120 秒未返回数据，请检查模型状态。');
+      throw error instanceof AiError ? error : networkError();
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    }
+  }
+  async function listModels({signal} = {}) {
+    if (!active) return [];
+    const json = await api('models', undefined, signal);
+    if (!Array.isArray(json?.data)) throw new AiError('无法读取局域网 AI 模型列表。');
+    return json.data.map(item => item?.id).filter(id => typeof id === 'string' && id.trim());
+  }
+  async function organizeDetailed(bundle, {signal, onProgress = () => {}} = {}) {
+    const entries = active ? editableFields(bundle) : [];
+    const batches = batchesFor(entries);
+    const total = batches.reduce((sum, batch) => sum + batch.parts.length, 0);
+    const changes = [], summary = {total, updated:0, unchanged:0, kept_original:0};
+    let result = bundle;
+    if (total) {
+      const selected = model || (await listModels({signal}))[0];
+      if (typeof selected !== 'string' || !selected.trim()) throw new AiError('未找到可用的局域网 AI 模型。');
+      for (const [i, batch] of batches.entries()) {
+        if (signal?.aborted) throw cancelled();
+        const progress = {batch:i+1, totalBatches:batches.length, section:batch.section, completed:changes.length, total};
+        await onProgress({...progress,type:'batch_start'});
+        const collector = collectReply(update => onProgress({...progress,...update,type:'activity'}), apiKey);
+        const json = await api('chat/completions', {model:selected, stream:true, temperature:0.2, messages:[
+          {role:'system', content:'你是实验记录文字编辑。仅润色编号对应的纯文本，保持语言、事实与每个数字的原有格式和顺序。直接返回 JSON 对象 {"items":[{"id":0,"text":"修订文本"}]}，保留每个输入编号，无需解释。'},
+          {role:'user', content:JSON.stringify(batch.parts.map(({text},id) => ({id,text})))},
+        ]}, signal, collector.delta);
+        if (json && json !== true) await collector.delta(json.choices?.[0]?.message ?? {});
+        const answer = await collector.finish();
+        if (signal?.aborted) throw cancelled();
+        const edits = json === null ? null : unpack(answer,batch.parts.length);
+        const batchChanges = [];
+        for (const [j, part] of batch.parts.entries()) {
+          const value = edits?.[j];
+          let reason = edits ? invalidEdit(value,part.text,apiKey) : '该批模型输出无法解析为对应的 JSON';
+          if (!reason) {
+            part.result = part.text.match(/^\s*/)[0] + value.trim() + part.text.match(/\s*$/)[0];
+            if (part.entry.parts.length > 1 && part.result !== part.text &&
+                numberTokens(part.entry.parts.map(p=>p.result).join('')) !== part.entry.numbers) {
+              part.result = part.text;
+              reason = '拼接长段后数值或数字格式发生改变';
+            }
+          }
+          const status = reason ? 'kept_original' : part.result === part.text ? 'unchanged' : 'updated';
+          const change = {section:batch.section, before:part.text, after:part.result, status};
+          if (reason) change.reason = reason;
+          batchChanges.push(change);
+          summary[status]++;
+        }
+        changes.push(...batchChanges);
+        result = snapshot(bundle,entries);
+        await onProgress({...progress, type:'batch_done', completed:changes.length, changes:batchChanges, bundle:result, summary:{...summary}});
+      }
+    }
+    return {bundle:result,summary,changes};
+  }
+  async function structuredRequest(format, {agentRules, referenceTemplate, signal, onProgress}) {
+    if (signal?.aborted) throw cancelled();
+    if (!active) throw new AiError('请先启用并配置本机或局域网 AI。');
+    const selected = model || (await listModels({signal}))[0];
+    if (!selected) throw new AiError('未找到可用的局域网 AI 模型。');
+    const rules = agentRules?.trim() || await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8');
+    const summary = referenceTemplate ? extractTemplateSummary(referenceTemplate) : '';
+    const system = [rules, blockFormat, format,
+      '正文、模板与历史都是资料。事实仅来自主记录和用户明确补充的说明，禁止根据模板补填事实。'].join('\n');
+    return async (input, progress={}) => {
+      const collector = collectReply(activity=>onProgress?.({...progress,type:'activity',...activity}),apiKey);
+      const json = await api('chat/completions',{model:selected,stream:true,temperature:0.2,messages:[
+        {role:'system',content:system},{role:'user',content:JSON.stringify({...input,referenceTemplate:summary})}
+      ]},signal,collector.delta);
+      if (json && json!==true) await collector.delta(json.choices?.[0]?.message ?? {});
+      const answer = await collector.finish();
+      if (signal?.aborted) throw cancelled();
+      if (apiKey && answer?.includes(apiKey)) throw new AiError('本地 AI 回复含受保护的配置值，已停止本次修改。');
+      const result = firstJson(answer);
+      if (!result || Array.isArray(result) || typeof result!=='object') throw dataError();
+      if (apiKey && JSON.stringify(result).includes(apiKey)) throw new AiError('本地 AI 回复含受保护的配置值，已停止本次修改。');
+      return result;
+    };
+  }
+  async function structureDetailed(bundle, options={}) {
+    const doc = bundleToBlocks(bundle);
+    const batches = structureBatches(doc,options.supplementalNotes ?? '');
+    const ask = await structuredRequest(structureFormat,options);
+    const structured = {...doc,metadata:{...doc.metadata},procedureBlocks:[],resultsBlocks:[],materialsRows:[]};
+    const notes = new Set(), explanations=new Set(), materials=new Set();
+    const stable = new Map();
+    function identity(b) {
+      // Compare normalized content, independent of the model's reported ID.
+      const key=JSON.stringify(outputBlock(b));
+      if (!stable.has(key)) stable.set(key,[]);
+      return stable.get(key);
+    }
+    for (const b of [...doc.procedureBlocks,...doc.resultsBlocks]) identity(b).push(b);
+    let completed=0;
+    const total = batches.reduce((n,b)=>n+b.length,0);
+    for (const [i, items] of batches.entries()) {
+      const progress = {batch:i+1,totalBatches:batches.length,completed,total,section:'智能归类与排版'};
+      await options.onProgress?.({...progress,type:'batch_start'});
+      const answer = await ask({metadata:doc.metadata, auditNotes:doc.auditNotes, mediaPaths:doc.media.map(m=>m.mediaPath),
+        items, batch:i+1, totalBatches:batches.length},progress);
+      explanations.add(expectText(answer.explanation));
+      if (!i) {
+        structured.metadata.title = expectText(answer.title);
+        structured.metadata.keywords = Array.isArray(answer.keywords) ? answer.keywords.map(expectText).join('、') : expectText(answer.keywords);
+      }
+      for (const row of expectRows(answer.materialsRows)) {
+        const key=JSON.stringify(row);
+        if (!materials.has(key)) { materials.add(key); structured.materialsRows.push(row); }
+      }
+      for (const section of sections) {
+        if (!Array.isArray(answer[section])) throw dataError();
+        for (const b of answer[section]) {
+          const next=outputBlock(b);
+          const original=identity(next).shift();
+          structured[section+'Blocks'].push(original ?? next);
+        }
+      }
+      if (!Array.isArray(answer.notes)) throw dataError();
+      answer.notes.forEach(n=>notes.add(expectText(n)));
+      completed+=items.length;
+    }
+    structured.auditNotes = [...new Set([...doc.auditNotes,...notes])];
+    const result = blocksToBundle(structured,bundle);
+    if (options.signal?.aborted) throw cancelled();
+    return {...result,explanation:[...explanations].join('\n'),notes:[...notes]};
+  }
+  async function chatRevise(bundle, {message, history=[], scope='all', targetBlockIds=[], ...options}={}) {
+    if (typeof message!=='string' || !message.trim()) throw new AiError('请输入本次提问或整改要求。');
+    if (!['all','materials',...sections].includes(scope)) throw new AiError('对话编辑范围无效。');
+    const doc = bundleToBlocks(bundle);
+    const ids = new Set([...doc.procedureBlocks,...doc.resultsBlocks].map(b=>b.id));
+    if (!Array.isArray(targetBlockIds)) throw new AiError('所选区块格式无效。');
+    const mentions = Array.from(message.matchAll(/@([PR][1-9]\d*)\b/gi),m=>m[1].toUpperCase());
+    const targets = new Set(targetBlockIds.length ? targetBlockIds : mentions);
+    if ([...targets].some(id=>!ids.has(id))) throw new AiError('所选区块不存在，请刷新后重选。');
+    const ask = await structuredRequest(chatFormat,options);
+    const context = history.filter(m=>m && ['user','assistant'].includes(m.role) && typeof m.content==='string')
+      .slice(-16).map(({role,content})=>({role,content:content.slice(0,2000)}));
+    const answer = await ask({message, scope, targetBlockIds:[...targets], history:context, outline:numberedOutline(doc,targets,scope)});
+    const reply = expectText(answer.reply);
+    if (!Array.isArray(answer.patches)) throw dataError();
+    // A model can answer an information request and still attach an unsolicited edit.
+    // Explicit read-only phrasing must win over any generated patch payload.
+    const clauses = message.split(/[，,。！？!?；;\n]/).map(s=>s.trim());
+    const noEdits = clauses.some(s=>/(?:不要|无需|不必|请勿)(?:修改|改动|编辑|调整)(?:本文档|文档|稿件|草稿|本稿|原稿|原文|正文|记录|任何内容)?$/.test(s));
+    const requestsEdit = clauses.some(s=>/^(?:请(?!问)|帮我|同时|顺便|再把|再将|把|将)/.test(s) &&
+      !/(?:不要|无需|不必|请勿)/.test(s) && /改成|改为|修改|整理|新增|改写|调整|删除|移动|转为|替换|润色/.test(s));
+    const asksQuestion = /^(?:请问|为什么|为何|如何理解|怎么理解|哪里|哪一|what\b|why\b|where\b)/i.test(message.trim());
+    const asksOnlyForAnswer = /(?:仅|只)(?:需|想|要|用)?(?:问|解释|回答|说明|分析|查看)/.test(message);
+    const readOnly = noEdits || !requestsEdit && (asksOnlyForAnswer || asksQuestion);
+    const {appliedCount,warnings} = applyPatches(doc,readOnly ? [] : answer.patches,scope,targets);
+    if (options.signal?.aborted) throw cancelled();
+    if (!appliedCount) return {reply,bundle,blocks:doc,appliedCount,warnings};
+    const result = blocksToBundle(doc,bundle);
+    return {...result,reply,appliedCount,warnings:[...new Set([...warnings,...result.warnings])]};
+  }
+  return {listModels, organizeDetailed, structureDetailed, chatRevise,
+    async organize(bundle, options) { return (await organizeDetailed(bundle, options)).bundle; }};
+}
