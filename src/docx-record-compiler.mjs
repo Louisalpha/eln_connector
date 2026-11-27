@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { attr, children, descend, openPackage, parseXml } from './docx-package.mjs';
-import { renderTable } from './table-renderer.mjs';
+import { materialColumnIndices, renderTable } from './table-renderer.mjs';
 
 const materialHeaders = ['Name', 'Batch No.', 'Specifications', 'Item / model', 'Manufacturer.', 'Remarks'];
 const summaryHeaders = ['Step', 'Section Heading', 'Documented Column / Gel', 'Pooled Fractions / Notes'];
@@ -14,14 +14,6 @@ const metadataLabels = {
   startDate: /^(?:(?:experiment )?start(?:ing)? date|开始日期|起始日期|开始时间)$/i,
   endDate: /^(?:(?:experiment )?(?:end|completion) date|结束日期|完成日期|结束时间)$/i,
 };
-const materialFields = [
-  /^(?:name|(?:material|reagent|instrument|equipment) name|materials?|reagents?|instruments?|equipment|(?:chromatography )?column|名称|品名|试剂名称|名称及规格|材料名称|仪器名称|材料|试剂|仪器)$/i,
-  /^(?:batch(?: no| number)?|lot(?: no| number)?|批号|批次)$/i,
-  /^(?:specs?|specifications?|规格|规格参数)$/i,
-  /^(?:item(?:\s*\/\s*model| no| number)?|model|cat(?:alog(?:ue)?)?(?: no| number)?|型号|货号)$/i,
-  /^(?:manufacturer|supplier|vendor|brand|厂家|制造商|供应商|品牌)$/i,
-  /^(?:remarks?|notes?|备注|说明)$/i,
-];
 const resultHeading = /^(?:(?:experimental?|purification|experimental purification)\s+)?results?(?:\s*(?:and|&|\/|与)\s*(?:discussion|analysis|observations?))?$|^(?:实验|纯化)?结果(?:分析|与讨论|与分析)?$/i;
 const materialHeading = /^(?:(?:experimental?\s+)?(?:materials?|reagents?|instruments?|equipment|consumables?|chromatography columns?)(?:(?:\s*(?:and|&|\/|,)\s*)(?:materials?|reagents?|instruments?|equipment|consumables?))*)$|^(?:实验)?(?:材料|试剂|仪器|耗材|层析柱)(?:[、与和及\/](?:材料|试剂|仪器|耗材|设备))*$/i;
 const procedureHeading = /^(?:experimental?\s+)?(?:procedures?|methods?|protocols?|design|workflow|purpose|schedule|buffer preparation)$|^(?:实验)?(?:步骤|方法|流程|目的|日程|设计|缓冲液配制)$/i;
@@ -123,6 +115,7 @@ function readBlocks(body, styles) {
 function findMetadata(blocks, fileName, audit) {
   const metadata = { title:'', keywords:'', researcher:'', startDate:'', endDate:'' };
   const used = new Set();
+  const usedRows = new Map();
   function set(key, value) {
     if (metadata[key] && value && value !== metadata[key]) audit.add('Metadata ' + key + ' has different source entries: ' + metadata[key] + ' / ' + value + '（待核对）');
     else if (value) metadata[key] = value;
@@ -134,28 +127,59 @@ function findMetadata(blocks, fileName, audit) {
       if (key) { set(key, pair[2]); used.add(block); }
       if (materialHeading.test(headingLabel(block.text)) || resultHeading.test(headingLabel(block.text)) || procedureHeading.test(headingLabel(block.text))) break;
     } else {
+      const consumed = new Set();
       for (let index = 0; index < block.rows.length; index++) {
         const row = block.rows[index];
         const keys = row.map(metadataKey);
         if (keys.length >= 2 && keys.every(Boolean) && block.rows[index + 1]) {
+          consumed.add(index);
           const values = block.rows[++index];
           keys.forEach((key,i) => set(key, values[i] || ''));
-          used.add(block);
+          consumed.add(index);
         } else {
           for (let i = 0; i < row.length; i++) {
             if (!keys[i]) continue;
             set(keys[i], row[i + 1] || '');
-            used.add(block);
+            consumed.add(index);
             i++;
           }
         }
       }
+      if (consumed.size) usedRows.set(block, consumed);
     }
   }
   if (!metadata.title && fileName) metadata.title = path.win32.basename(fileName).replace(/\.docx$/i, '');
   const names = { title:'Title', keywords:'Keywords', researcher:'Researcher', startDate:'Start Date', endDate:'End Date' };
   for (const [key,value] of Object.entries(metadata)) if (!value) audit.add(names[key] + ' 待补');
-  return { metadata, used };
+  const body = [];
+  const keepPhotos = parts => {
+    for (const part of parts) {
+      if (typeof part !== 'string') body.push({kind:'p', level:0, text:'', parts:[part]});
+    }
+  };
+  for (const block of blocks) {
+    const consumed = usedRows.get(block);
+    if (used.has(block)) keepPhotos(block.parts);
+    else if (!consumed) body.push(block);
+    else {
+      let table;
+      for (const [index, cells] of block.cellParts.entries()) {
+        if (consumed.has(index)) {
+          keepPhotos(cells.flat());
+          table = undefined;
+        } else {
+          if (!table) {
+            table = {kind:'table', rows:[], cellParts:[], photos:[]};
+            body.push(table);
+          }
+          table.rows.push(block.rows[index]);
+          table.cellParts.push(cells);
+          table.photos.push(...cells.flat().filter(part => typeof part !== 'string'));
+        }
+      }
+    }
+  }
+  return { metadata, blocks:body };
 }
 
 function relationPath(target) {
@@ -242,9 +266,8 @@ function createRecord(buffer, fileName) {
   if (!body || document.name !== 'document') throw new Error('DOCX main document body is missing.');
   const styles = new Map(children(parseXml(readPart('word/styles.xml')), 'style').map(node =>
     [attr(node,'styleId'), attr(children(node,'name')[0], 'val')]));
-  const blocks = readBlocks(body, styles);
   const audit = new Set();
-  const { metadata, used } = findMetadata(blocks, fileName, audit);
+  const { metadata, blocks } = findMetadata(readBlocks(body, styles), fileName, audit);
   const { media, byId } = loadMedia(blocks, parseXml(readPart('word/_rels/document.xml.rels')), readPart, audit);
   const materialsRows = [];
   const materialsByName = new Map();
@@ -316,13 +339,8 @@ function createRecord(buffer, fileName) {
     }
   }
   for (const [index, block] of blocks.entries()) {
-    if (used.has(block)) {
-      const photos = block.kind === 'table' ? block.photos : block.parts.filter(value => typeof value !== 'string');
-      for (const reference of photos) procedure.push({ kind:'p', level:0, text:'', parts:[reference] });
-      continue;
-    }
     if (block.kind === 'table') {
-      const indices = block.rows[0].map(text => materialFields.findIndex(regex => regex.test(cleanLabel(text))));
+      const indices = materialColumnIndices(block.rows[0]);
       const recipe = recipes.get(block);
       if (recipe && area === 'materials') {
         for (const cells of block.rows.slice(recipe.headerIndex + 1)) {
@@ -566,9 +584,9 @@ export async function compileDocxFile(inputPath, outDir) {
       name = path.basename(entry.fileName,ext) + '-' + digest + ext;
       await publishFile(path.join(mediaDir,name),data);
       contentPaths.set(key,name);
+      descriptors.push({...entry, fileName:name, mediaPath:'media/' + name});
     }
     const mediaPath = 'media/' + name;
-    descriptors.push({...entry, fileName:name, mediaPath});
     urls.set(entry.relId,mediaPath);
     urls.set(entry.mediaPath,mediaPath);
   }
@@ -576,7 +594,7 @@ export async function compileDocxFile(inputPath, outDir) {
   const descriptor = { ...offline, media:descriptors };
   await publishFile(previewPath,preview(renderRecord(record)));
   await publishFile(bundlePath,JSON.stringify(descriptor,null,2) + '\n');
-  return { previewPath,bundlePath,mediaCount:record.media.length };
+  return { previewPath,bundlePath,mediaCount:descriptors.length };
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

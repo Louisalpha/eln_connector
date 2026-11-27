@@ -8,6 +8,8 @@ let fileIds = [];
 let testedConnection = false;
 let canUndo = false;
 let serverEdits;
+let currentBundle, currentRevision, currentSourceId;
+let previewSynchronized = true;
 let blocks = {procedureBlocks:[], resultsBlocks:[]};
 const editedDuringAi = new Set();
 let renderedProcedure, renderedResults;
@@ -17,8 +19,8 @@ function message(text, error = false) {
   $('message').dataset.error = String(error);
   if ($('mfa').open) $('mfaStatus').textContent = text;
 }
-async function request(route, body, file, method = 'POST') {
-  const headers = { 'X-Local-Token': token };
+async function request(route, body, file, method = 'POST', extraHeaders = {}) {
+  const headers = { 'X-Local-Token': token, ...extraHeaders };
   if (file) {
     headers['X-File-Name'] = encodeURIComponent(file.name);
     headers['X-Last-Modified'] = String(file.lastModified);
@@ -26,7 +28,16 @@ async function request(route, body, file, method = 'POST') {
   const response = await fetch('/api/' + route, { method, headers,
     body: method === 'GET' ? undefined : file || JSON.stringify(body || {}), redirect: 'error', credentials: 'omit' });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || '请求失败。');
+  if (!response.ok) {
+    if (response.status === 409 && result.error === '预览内容已变更，请先核对最新预览后再操作。') {
+      previewSynchronized = false;
+      $('publish').disabled = true;
+      step(2);
+      await refreshWorkbench();
+      invalidateReport();
+    }
+    throw new Error(result.error || '请求失败。');
+  }
   return result;
 }
 function run(callback, status = '') {
@@ -51,6 +62,10 @@ function step(n) {
     $('step' + index).hidden = index !== n;
   }
   message('');
+  if (n === 2 && currentBundle) {
+    renderPreview('document', currentBundle.procedureHtml, currentBundle.media);
+    renderPreview('resultsDocument', currentBundle.resultsHtml, currentBundle.media);
+  }
   if (n === 2 && !aiRunning) {
     $('aiPanel').hidden = !aiConfig().enabled;
     $('retryAi').hidden = !aiConfig().enabled;
@@ -74,6 +89,7 @@ function row(values = []) {
   tr.insertCell().append(remove);
 }
 function showBundle(bundle, duringAi = false) {
+  currentBundle = bundle;
   for (const key of ['title','keywords']) {
     if (!duringAi || !editedDuringAi.has(key)) $(key).value = bundle.metadata[key] ?? '';
   }
@@ -96,7 +112,7 @@ function showBundle(bundle, duringAi = false) {
 }
 function renderPreview(id, html, media) {
   const template = document.createElement('template');
-  template.innerHTML = html;
+  template.innerHTML = html.trim() ? html : '<p style="color:#6b7c73;font-size:13px">（本栏暂无内容）</p>';
   const images = new Map(media.map(item => [item.mediaPath, item]));
   for (const img of template.content.querySelectorAll('img')) {
     const item = images.get(img.getAttribute('src'));
@@ -106,6 +122,11 @@ function renderPreview(id, html, media) {
   $(id).srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; form-action \'none\'; base-uri \'none\'"><style>body{padding:0 10px;color:#18251f;overflow-wrap:anywhere}img{max-width:100%}</style>' + template.innerHTML;
 }
 function displayDocument(result, preserveEdits = false) {
+  if (Number.isInteger(result.revision)) {
+    currentRevision = result.revision;
+    if (result.current && result.bundle) previewSynchronized = true;
+  }
+  if (result.sourceId !== undefined) currentSourceId = result.sourceId;
   if (result.bundle) {
     const {metadata, materialsRows} = result.bundle;
     serverEdits = {title:String(metadata.title ?? ''), keywords:String(metadata.keywords ?? ''),
@@ -150,7 +171,7 @@ function renderBlockList() {
       move.disabled = aiRunning;
       move.onclick = run(async () => {
         editedDuringAi.clear();
-        displayDocument(await request('blocks/move', {blockId:block.id, section:destination, edits:currentEdits()}), true);
+        displayDocument(await request('blocks/move', {revision:currentRevision, blockId:block.id, section:destination, edits:currentEdits()}), true);
         invalidateReport();
         message('已移动区块 ' + block.id + '。');
       });
@@ -225,6 +246,7 @@ async function organizePreview(chat = false) {
   const body = chat ? {message:prompt, scope:$('chatScope').value, targetBlockIds, ai:{...ai,enabled:true}} :
     {mode:mode() === 'ai' ? 'polish' : 'structure', supplementalNotes:$('supplementalNotes').value.trim(), ai};
   body.edits = currentEdits();
+  body.revision = currentRevision;
   aiRunning = true;
   invalidateReport();
   const controls = [...document.querySelectorAll('[data-go],[data-step],#extras,#preview,#publish,#retryAi,#sendChat,#undo')];
@@ -238,6 +260,7 @@ async function organizePreview(chat = false) {
   $('aiProgress').value = 0;
   $('retryAi').hidden = true;
   $('stopAi').hidden = false;
+  $('stopAi').textContent = chat ? '停止对话' : body.mode === 'structure' ? '停止整理（保留整理前原稿）' : '停止整理（保留当前已改内容）';
   $('stopAi').disabled = true;
   $('stopChat').hidden = !chat;
   $('stopChat').disabled = true;
@@ -250,6 +273,7 @@ async function organizePreview(chat = false) {
   tick();
   const timer = setInterval(tick, 1000);
   const stream = new AbortController();
+  let terminal = false;
   try {
     const response = await fetch(chat ? '/api/ai/chat-stream' : '/api/organize-stream', {method:'POST',redirect:'error',credentials:'omit',signal:stream.signal,
       headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(body)});
@@ -257,7 +281,7 @@ async function organizePreview(chat = false) {
     $('stopAi').disabled = false;
     $('stopChat').disabled = false;
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = '', terminal = false;
+    let buffer = '';
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
@@ -266,11 +290,12 @@ async function organizePreview(chat = false) {
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const event = JSON.parse(buffer.slice(0, newline));
         buffer = buffer.slice(newline + 1);
-        if (event.type === 'error') { displayDocument(event, true); throw new Error(event.message); }
+        if (event.type === 'error') { displayDocument(event, true); terminal = true; throw new Error(event.message); }
         if (event.type === 'cancelled' || event.type === 'done') {
-          terminal = true;
           displayDocument(event, true);
-          const label = event.type === 'cancelled' ? '已停止，已完成批次的修改已保留。' :
+          terminal = true;
+          const label = event.type === 'cancelled' ?
+            (chat ? '已停止对话，未应用本次修改。' : body.mode === 'structure' ? '已停止整理，已保留整理前原稿。' : '已停止，已完成批次的修改已保留。') :
             chat ? '本地 AI 已回复，已应用 ' + (event.appliedCount ?? 0) + ' 项修改。' :
             event.summary ? '整理完成。已修改 ' + event.summary.updated + ' 段，自动保护 ' + event.summary.kept_original + ' 段。' :
             '整理完成，请核对步骤、结果及对话中的分类说明。';
@@ -286,17 +311,28 @@ async function organizePreview(chat = false) {
         } else renderAiEvent(event, chat);
       }
     }
-    if (!terminal) throw new Error('整理连接已中断，请核对已完成的批次。');
+    if (!terminal) throw new Error('整理连接已中断，请核对最新预览。');
   } catch (error) {
+    if (!terminal) {
+      stream.abort();
+      previewSynchronized = false;
+      try { await refreshWorkbench(true); }
+      catch {
+        const message = '最新预览同步失败。请刷新工作台或重新导入后再上传。';
+        $('aiActivity').textContent = message;
+        if (chat) $('chatStatus').textContent = message;
+        throw new Error(message);
+      }
+    }
     if (chat) $('chatStatus').textContent = error.message;
-    $('aiActivity').textContent = '整理已中断，已完成的批次保留在预览中。';
+    $('aiActivity').textContent = error.message;
     throw error;
   } finally {
     stream.abort();
     aiRunning = false;
     clearInterval(timer); tick();
     controls.forEach((control,i) => { control.disabled = previous[i]; });
-    $('publish').disabled = !imported;
+    $('publish').disabled = !imported || !previewSynchronized;
     $('stopAi').hidden = true;
     $('stopChat').hidden = true;
     syncUndo();
@@ -331,17 +367,20 @@ async function importSource(useText) {
   $('findBlock').value = $('chatInput').value = $('chatStatus').textContent = '';
   canUndo = false;
   blocks = {procedureBlocks:[],resultsBlocks:[]};
-  displayDocument({history:[],...result});
+  currentBundle = currentRevision = currentSourceId = undefined;
+  previewSynchronized = true;
   imported = true;
   document.querySelector('[data-go="2"]').disabled = false;
   fileIds = [];
   $('files').replaceChildren();
   $('attachWord').checked = false;
+  $('allowDuplicateAttachments').checked = false;
   $('report').hidden = true;
   $('publish').disabled = false;
   $('filename').textContent = result.name || (fromFile ? file.name : '实验流水账.txt');
   resetTargets();
   step(2);
+  displayDocument({history:[],...result});
   const ai = aiConfig();
   $('aiPanel').hidden = !ai.enabled;
   if (ai.enabled && ai.baseUrl) {
@@ -353,7 +392,7 @@ async function importSource(useText) {
 $('importText').onclick = run(() => importSource(true), '正在本机导入流水账…');
 $('preview').onclick = run(() => importSource(false), '正在本机解析记录…');
 $('undo').onclick = run(async () => {
-  const result = await request('bundle/undo', {edits:currentEdits()});
+  const result = await request('bundle/undo', {revision:currentRevision, edits:currentEdits()});
   displayDocument(result); invalidateReport(); message('已撤销上一步修改。');
 });
 $('addRow').onclick = () => { editedDuringAi.add('materialsRows'); row(); syncUndo(); };
@@ -445,11 +484,13 @@ function showReport(report) {
   const r = report.readback;
   const data = [
     ['目标实验页', [report.tabName, report.expId && 'ID ' + report.expId].filter(Boolean).join(' · ')],
-    ['保存回执', report.saved === true ? '已确认' : '回执缺失，已通过回读确认目标内容'],
+    ['保存回执', report.receiptRecovered ? '会话重连后已通过完整回读确认' :
+      report.receiptConfirmed || report.saved === true ? '已确认' : '服务端未返回标准回执，已通过完整回读确认内容一致'],
     ['标题与关键词', '与待存内容一致'], ['材料表', r.materialRows + ' 行，六列逐格核对通过'],
     ['模块', '顺序与标识已核对，本次新增 ' + report.modulesAdded + ' 个'],
     ['三线表与配图', r.tables + ' 张表，' + r.images + ' 处图片引用，本次上传 ' + report.imagesUploaded + ' 张'],
-    ['附件', '回读 ' + r.attachments + ' 个，本次上传 ' + report.attachmentsUploaded + ' 个'],
+    ['附件', '回读 ' + r.attachments + ' 个，本次上传 ' + report.attachmentsUploaded + ' 个' +
+      (report.attachmentsSkipped?.length ? '；已跳过同名文件：' + report.attachmentsSkipped.join('、') : '')],
   ];
   for (const [key, label] of [['procedure', '步骤正文'], ['results', '结果正文']]) {
     const m = r.editors[key];
@@ -469,6 +510,7 @@ function showReport(report) {
   $('report').focus();
 }
 function handle(result) {
+  if (Number.isInteger(result.revision)) currentRevision = result.revision;
   if (result.mfaRequired) {
     $('mfaInfo').textContent = (result.isVerifyCodeSend ? '验证码已发送' : '请输入鹰谷邮箱验证码') + (result.email ? '（' + result.email + '）' : '') + '。';
     $('code').value = '';
@@ -503,14 +545,15 @@ $('publish').onclick = run(async () => {
   const type = $('targetType').value;
   if (!$('targetLabel').hidden && !$('targetList').value) throw new Error('请先选择目标。');
   const value = type === 'number' ? $('expNum').value : $('targetList').value;
-  try { handle(await request('publish', { ...currentEdits(),
+  try { handle(await request('publish', { ...currentEdits(), revision:currentRevision,
+    allowDuplicateAttachmentNames: $('allowDuplicateAttachments').checked,
     attachSource: $('attachWord').checked, attachmentIds: fileIds, target: { type, value },
     ...connectionInput() })); }
   catch (error) { resetTargets(); throw error; }
 }, '正在连接鹰谷，请等待操作完成…');
 function invalidateReport() {
   $('report').hidden = true;
-  $('publish').disabled = aiRunning || !imported;
+  $('publish').disabled = aiRunning || !imported || !previewSynchronized;
 }
 for (const id of ['step2', 'step3']) $(id).addEventListener('input', invalidateReport);
 $('step2').addEventListener('click', event => {
@@ -519,6 +562,24 @@ $('step2').addEventListener('click', event => {
 $('mfaForm').onsubmit = run(async () => { handle(await request('mfa', { code: $('code').value })); }, '正在验证…');
 $('resendMfa').onclick = run(async () => { handle(await request('mfa/resend')); }, '正在重新发送验证码…');
 $('cancelMfa').onclick = () => { if (!working) $('mfa').close(); };
+async function refreshWorkbench(preserveEdits = false) {
+  const state = await request('workbench', null, null, 'GET', {'X-Wait-For-AI':'1'});
+  if (!state.current) throw new Error('无法同步当前文档，请重新导入后核对预览。');
+  const sameSource = currentSourceId !== undefined && currentSourceId === state.sourceId;
+  if (!sameSource) {
+    $('attachWord').checked = $('allowDuplicateAttachments').checked = false;
+    $('chatInput').value = $('findBlock').value = '';
+    resetTargets();
+  }
+  $('filename').textContent = state.name;
+  fileIds = [];
+  $('files').replaceChildren();
+  (state.attachments || []).forEach(addAttachment);
+  displayTemplate(state.template);
+  renderedProcedure = renderedResults = undefined;
+  displayDocument(state, preserveEdits && sameSource);
+  previewSynchronized = true;
+}
 async function initialize() {
   try { credentialStatus((await request('credentials/status')).saved); } catch { credentialStatus(false); }
   try {
@@ -527,10 +588,10 @@ async function initialize() {
     if (state.current) {
       imported = true;
       $('filename').textContent = state.name;
+      step(2);
       displayDocument(state);
       (state.attachments || []).forEach(addAttachment);
       document.querySelector('[data-go="2"]').disabled = $('publish').disabled = false;
-      step(2);
     }
   } catch (error) { message(error.message, true); }
 }

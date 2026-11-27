@@ -1,10 +1,12 @@
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { isDeepStrictEqual } from 'node:util';
 import { ACCEPT_LANGUAGE, assertPlugLoginEndpoint, createAuthSession, createCookieSession, DEFAULT_ELN_BASE, validatedOrigin } from './ineln-auth.mjs';
-import { extractReloadEditorHtml, parseExperimentViewResponse } from './ineln-view.mjs';
+import { extractReloadEditorHtml, htmlElements, parseHtml, parseExperimentViewResponse } from './ineln-view.mjs';
 export { parseExperimentViewResponse };
 
 export const MAX_TEMP_DATA_LENGTH = 9.5 * 1024 * 1024;
+// Maximum UTF-8 length of an image URL whose location is supplied by an upload.
+export const MAX_UPLOADED_IMAGE_URL_BYTES = 8192;
 const ROUTES = new Map([
   ['experiment/view-exp', {}],
   ['experiment/reload-module', { relay_id: /^\d+$/, for_edit: /^[01]$/ }],
@@ -37,6 +39,19 @@ export function encodeTempData(value) {
   const encoded = gzipSync(Buffer.from(json, 'utf8'), { level: 3 }).toString('base64');
   if (encoded.length > MAX_TEMP_DATA_LENGTH) throw new Error('Encoded tempData exceeds the size limit.');
   return encoded;
+}
+
+export function preflightTempData(payload, unknownBytes = 0) {
+  encodeTempData(payload);
+  if (!unknownBytes) return;
+  // A zlib compressBound-style bound, including the gzip wrapper and Base64
+  // padding. This is conservative even if every server-supplied byte is new
+  // and changing the URLs prevents compression of the surrounding HTML.
+  const bytes = Buffer.byteLength(JSON.stringify(payload)) + unknownBytes;
+  const bound = bytes + Math.ceil(bytes / 4096) + Math.ceil(bytes / 16384) + Math.ceil(bytes / 33554432) + 32;
+  if (4 * Math.ceil(bound / 3) > MAX_TEMP_DATA_LENGTH) {
+    throw new Error('The draft may exceed the size limit after inserting server-issued URLs or module details.');
+  }
 }
 
 export function decodeTempData(encoded) {
@@ -101,11 +116,7 @@ export function recordId(value) {
   throw new Error('An explicit experiment identifier is required.');
 }
 
-function checkBusiness(result, saving, finalDraft = false) {
-  if (!isObject(result)) {
-    if (finalDraft) throw new DraftSaveUnconfirmedError();
-    throw new Error('Unrecognized inELN response.');
-  }
+function acknowledgedFields(result) {
   let acknowledged = false;
   for (const key of ['success', 'ok']) {
     if (!Object.hasOwn(result, key)) continue;
@@ -124,7 +135,43 @@ function checkBusiness(result, saving, finalDraft = false) {
     if (['success', 'ok', 1, '1', 200, '200', true].includes(result.status)) acknowledged = true;
     else throw new Error('Unrecognized or unsuccessful inELN response status.');
   }
-  if (!acknowledged && finalDraft) throw new DraftSaveUnconfirmedError();
+  return acknowledged;
+}
+
+function checkBusiness(result, saving, finalDraft = false, expId) {
+  if (!isObject(result)) {
+    if (finalDraft && [true, 1, '1'].includes(result)) return result;
+    if (finalDraft && ![false, 0, '0'].includes(result)) throw new DraftSaveUnconfirmedError();
+    throw new Error('Unrecognized or unsuccessful inELN response.');
+  }
+  let acknowledged = acknowledgedFields(result);
+  if (finalDraft) {
+    if (expId != null && !receiptMatchesRecord(result, expId)) throw new Error('Unexpected record in save receipt.');
+    if ([false,0,'0'].includes(result.data)) throw new Error('inELN rejected the draft save.');
+    let identified = false, ambiguousMessage = false;
+    for (const part of [result, result.data].filter(isObject)) {
+      if (part !== result && acknowledgedFields(part)) acknowledged = true;
+      for (const [key, accepted] of [
+        ['state', ['SUCCESS', 'success', 'ok', 1, '1', true]],
+        ['result', [true, 1, '1', 'true', 'success', 'ok']],
+      ]) {
+        if (!Object.hasOwn(part, key)) continue;
+        if (!accepted.includes(part[key])) throw new Error('inELN rejected the draft save.');
+        acknowledged = true;
+      }
+      const messages = [part.message, part.msg, part.info, part.data].filter(value => typeof value === 'string' && value.trim());
+      if (messages.some(msg => /fail|error|reject|denied|forbidden|locked|invalid|unsuccess|not saved|失败|错误|异常|未(?:能|成功|保存)|不成功|拒绝|(?:无|没有)权限|锁定|不允许|禁止/i.test(msg)) ||
+          [part.errmsg, part.error_message, part.errorMessage, part.errorMsg].some(msg => typeof msg === 'string' && msg.trim()) ||
+          [part.errcode, part.error_code, part.errorCode, part.errCode].some(code => code != null && ![0,'0'].includes(code))) throw new Error('inELN rejected the draft save.');
+      if (messages.some(msg => /保存成功/.test(msg))) acknowledged = true;
+      if ([part.message, part.msg, part.info].some(msg => typeof msg === 'string' && msg.trim() &&
+          !/成功|已保存|已完成|\b(?:saved|ok|completed|success(?:ful(?:ly)?)?)\b/i.test(msg))) ambiguousMessage = true;
+      if (['exp_id','experiment_id','expId','experimentId'].some(key => part[key] != null && String(part[key]).trim() !== '') ||
+          (part.exp_version != null && /^\d+$/.test(String(part.exp_version)))) identified = true;
+    }
+    if (!acknowledged && identified) acknowledged = true;
+    if (!acknowledged || ambiguousMessage) throw new DraftSaveUnconfirmedError();
+  }
   if (saving && !acknowledged) throw new Error('Draft save was not acknowledged. Re-read before retrying.');
   return result;
 }
@@ -134,13 +181,51 @@ export class DraftSaveUnconfirmedError extends Error {
   constructor() { super('Draft save unconfirmed. Check the record before retrying.'); }
 }
 
-export function checkDraftAcknowledgement(result) {
-  return checkBusiness(result, true, true);
+export function checkDraftAcknowledgement(result, expId) {
+  return checkBusiness(result, true, true, expId);
 }
 
 export function receiptMatchesRecord(receipt, expId) {
   return [receipt, receipt?.data].every(part => !isObject(part) ||
     ['exp_id', 'experiment_id', 'expId', 'experimentId'].every(key => part[key] == null || String(part[key]) === String(expId)));
+}
+
+// The open-tab clock changes on reads. Keep its presence and every other field
+// in the comparison, and never rewrite the payload sent to the server.
+export function comparisonBase(base) {
+  return Object.hasOwn(base, 'last_tab_open_time') ? { ...base, last_tab_open_time: '' } : base;
+}
+
+export function comparisonEvidence(evidence) {
+  if (typeof evidence !== 'string') return { ...evidence, base_data: comparisonBase(evidence.base_data) };
+  const clocks = htmlElements(parseHtml(evidence), node => node.tag === 'input' &&
+    (node.attrs.class ?? '').split(/\s+/).includes('last_tab_open_time') && node.attrRanges.value);
+  let html = evidence;
+  for (const clock of clocks.reverse()) {
+    const { start, end } = clock.attrRanges.value;
+    html = html.slice(0, start) + html.slice(end);
+  }
+  return html;
+}
+
+export function hiddenControlsMatch(before, after) {
+  if (typeof before !== 'string' && typeof after !== 'string') return true;
+  if (typeof before !== 'string' || typeof after !== 'string') return false;
+  const signature = html => outerControls(htmlElements(parseHtml(html)))
+      .filter(n => n.tag === 'input' && n.attrs.type?.toLowerCase() === 'hidden' && !['title','keywords','company_id'].includes(n.attrs.name))
+      .map(n => (n.attrs.class ?? '').split(/\s+/).includes('last_tab_open_time') ? {...n.attrs,value:''} : n.attrs);
+  return isDeepStrictEqual(signature(before), signature(after));
+}
+
+function outerControls(nodes) {
+  const lines = nodes.filter(n => (n.attrs.class ?? '').split(/\s+/).includes('modul_line'));
+  return nodes.filter(n => ['input','textarea','select'].includes(n.tag) &&
+    !lines.some(line => n.start >= line.start && n.end <= line.end));
+}
+
+export function completeBaseControls(nodes) {
+  const outer = outerControls(nodes);
+  return ['title','keywords','exp_page','book_id'].every(key => outer.some(n => n.attrs.id === key || n.attrs.name === key));
 }
 
 export function safeImageUrl(value) {
@@ -158,7 +243,8 @@ async function saveRecovery(client, payload) {
   const target = parseExperimentViewResponse(payload);
   const expId = target.base_data.experiment_id;
   async function snapshot() {
-    const state = parseExperimentViewResponse(await client.viewExperiment(expId));
+    const reply = await client.viewExperiment(expId);
+    const state = parseExperimentViewResponse(reply);
     if (state.editable !== true || state.base_data.experiment_id !== expId) throw new Error('Expected an editable draft.');
     const seen = new Set();
     for (const module of state.modules) {
@@ -173,7 +259,13 @@ async function saveRecovery(client, payload) {
         module.editorHtml = contents;
       }
     }
-    return { base_data: state.base_data, modules: state.modules };
+    const sources = [reply, reply?.data].filter(isObject);
+    const source = sources.find(part => typeof part.contentHtml === 'string');
+    if (source && !completeBaseControls(htmlElements(parseHtml(source.contentHtml)))) throw new Error('Incomplete draft readback.');
+    const encoded = sources.find(part => typeof part.tempData === 'string');
+    const wire = sources.find(part => isObject(part.base_data)) ?? (encoded && decodeTempData(encoded.tempData));
+    return { base_data: comparisonBase(state.base_data), modules: state.modules,
+      evidence: source ? comparisonEvidence(source.contentHtml) : wire && comparisonEvidence({base_data:wire.base_data,module_data:wire.module_data}) };
   }
   const original = await snapshot();
   const identity = modules => modules.map(({ relayId, dataType }) => [relayId, dataType]);
@@ -181,10 +273,11 @@ async function saveRecovery(client, payload) {
   for (const [index, module] of target.modules.entries()) {
     if (module.dataType === 'upload_file_data') module.uploadedFiles = original.modules[index].uploadedFiles;
   }
-  const expected = { base_data: { ...original.base_data, ...target.base_data }, modules: target.modules };
+  const expected = { base_data: comparisonBase({ ...original.base_data, ...target.base_data }), modules: target.modules };
   return async function reconcile() {
     const current = await snapshot();
-    if (isDeepStrictEqual(current, expected)) return 'saved';
+    if (isDeepStrictEqual({ base_data: current.base_data, modules: current.modules }, expected) &&
+        hiddenControlsMatch(original.evidence, current.evidence)) return 'saved';
     if (isDeepStrictEqual(current, original)) return 'unchanged';
     return 'partial';
   };
@@ -256,7 +349,7 @@ export function createInElnClient(options = {}) {
         }
       }
       let result;
-      try { result = await response.json(); } catch {
+      try { result = JSON.parse((await response.text()).replace(/^\uFEFF/, '').trim()); } catch {
         if (savingDraft) throw new DraftSaveUnconfirmedError();
         throw new Error('Invalid inELN JSON response.');
       }
@@ -342,6 +435,7 @@ export function createInElnClient(options = {}) {
       const image = isObject(reply.data) ? reply.data : reply;
       if (image.state !== undefined && image.state !== 'SUCCESS') throw new Error('Image upload was not acknowledged.');
       const url = safeImageUrl(image.url);
+      if (Buffer.byteLength(url) > MAX_UPLOADED_IMAGE_URL_BYTES) throw new Error('Unexpected length of the uploaded image URL.');
       return {
         url, original: typeof image.original === 'string' ? image.original : '',
         title: typeof image.title === 'string' ? image.title : '', state: image.state ?? '',
@@ -366,7 +460,9 @@ export function createInElnClient(options = {}) {
       validateWire(payload);
       if (session.renew && !reconcile) reconcile = await saveRecovery(client, payload);
       const fields = new URLSearchParams({ tempData: encodeTempData(payload) });
-      return request('experiment/save-experiment', { body: fields, reconcile }).then(checkDraftAcknowledgement);
+      const base = payload.base_data;
+      return request('experiment/save-experiment', { body: fields, reconcile }).then(receipt =>
+        checkDraftAcknowledgement(receipt, base.experiment_id ?? base.exp_id ?? base.expId ?? base.id));
     },
   };
   return client;

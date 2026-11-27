@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { inflateSync, deflateSync, crc32 } from 'node:zlib';
-import { renderTable } from './table-renderer.mjs';
+import { materialColumnIndices, renderTable } from './table-renderer.mjs';
 
 const maxBytes = 128 * 1024 * 1024;
 const maxObjects = 250000;
@@ -357,11 +357,58 @@ function cmap(bytes) {
   }
   return {map,sizes:[...sizes].filter(n=>n>=1 && n<=4).sort((a,b)=>b-a)};
 }
+const glyphNames = {
+  space:' ', exclam:'!', quotedbl:'"', numbersign:'#', dollar:'$', percent:'%', ampersand:'&',
+  quotesingle:"'", parenleft:'(', parenright:')', asterisk:'*', plus:'+', comma:',', hyphen:'-',
+  period:'.', slash:'/', colon:':', semicolon:';', less:'<', equal:'=', greater:'>', question:'?',
+  at:'@', bracketleft:'[', backslash:'\\', bracketright:']', asciicircum:'^', underscore:'_',
+  grave:'\x60', braceleft:'{', bar:'|', braceright:'}', asciitilde:'~', nonbreakingspace:'\u00a0',
+  zero:'0', one:'1', two:'2', three:'3', four:'4', five:'5', six:'6', seven:'7', eight:'8', nine:'9',
+  minus:'−', multiply:'×', divide:'÷', plusminus:'±', lessequal:'≤', greaterequal:'≥', notequal:'≠',
+  approxequal:'≈', degree:'°', bullet:'•', endash:'–', emdash:'—', ellipsis:'…', infinity:'∞',
+  quotedblleft:'“', quotedblright:'”', quoteleft:'‘', quoteright:'’', fi:'ﬁ', fl:'ﬂ', micro:'µ',
+  copyright:'©', registered:'®', trademark:'™', Euro:'€', sterling:'£', yen:'¥', partialdiff:'∂',
+  integral:'∫', summation:'∑', product:'∏', radical:'√', arrowright:'→', arrowleft:'←',
+  sigma1:'ς', theta1:'ϑ', phi1:'ϕ', omega1:'ϖ',
+};
+const greekNames = 'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega'.split(' ');
+for (const [index, name] of greekNames.entries()) {
+  const upper = 'ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ'[index];
+  glyphNames[name] = upper;
+  glyphNames[name.toLowerCase()] = upper.toLowerCase();
+}
+
+function glyphText(pdfName) {
+  const name = pdfName.slice(1).split('.')[0];
+  if (/^[A-Za-z0-9]$/.test(name)) return name;
+  if (Object.hasOwn(glyphNames,name)) return glyphNames[name];
+  if (/^uni(?:[\da-f]{4})+$/i.test(name)) {
+    const units = Buffer.from(name.slice(3),'hex');
+    return utf16.decode(units);
+  }
+  if (/^u[\da-f]{4,6}$/i.test(name)) {
+    const code = parseInt(name.slice(1),16);
+    if (code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) return String.fromCodePoint(code);
+  }
+  return '\uFFFD';
+}
+
 function fontCodec(font, resolve, notes) {
   const mapping = resolve(font?.ToUnicode);
   const codeMap = mapping?.bytes && cmap(streamData(mapping,resolve));
   const encoding = resolve(font?.Encoding);
   const base = encoding?.BaseEncoding ?? encoding;
+  const differences = new Map();
+  const remapped = resolve(encoding?.Differences);
+  if (Array.isArray(remapped)) {
+    let code = -1;
+    for (const item of remapped) {
+      if (Number.isInteger(item)) code = item;
+      else if (typeof item === 'string' && item.startsWith('/') && code >= 0 && code <= 255) {
+        differences.set(code++,glyphText(item));
+      }
+    }
+  }
   const cid = resolve(resolve(font?.DescendantFonts)?.[0]);
   const widths = resolve(font?.Widths) ?? [];
   const cidWidths = new Map(), source = resolve(cid?.W) ?? [];
@@ -399,7 +446,8 @@ function fontCodec(font, resolve, notes) {
         glyph = '\uFFFD';
       } else {
         const b = bytes.subarray(i,i+1);
-        glyph = base === '/PDFDocEncoding' ? docString(b) : ansi.decode(b);
+        glyph = differences.get(b[0]) ?? (base === '/PDFDocEncoding' ? docString(b) : ansi.decode(b));
+        if (glyph.includes('\uFFFD')) notes.add('部分 PDF 字形缺少 Unicode 映射，已标出替代字符，请对照原件。');
       }
       const code = bytes.readUIntBE(i,n);
       units += (cid ? (cidWidths.get(code) ?? cid.DW ?? 1000) : widths[code-(font?.FirstChar ?? 0)]) ?? 500;
@@ -656,14 +704,19 @@ function chooseSection(heading) {
 function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {}) {
   const metadata = {title:path.parse(fileName).name,keywords:'',researcher:'',startDate:'',endDate:''};
   const materialsRows = [], output = {procedure:[],results:[]};
-  const materialNames = new Set();
+  const rowsByName = new Map();
   let section = 'procedure', last = section;
   const span = text => '<span style="font-family: Times New Roman, SimSun, serif;">' + esc(text) + '</span>';
-  function material(name) {
-    name = name.trim();
-    if (name && !materialNames.has(name)) {
-      materialNames.add(name);
-      materialsRows.push([name,'','','','','']);
+  function material(row) {
+    if (!row[0]) return;
+    const existing = rowsByName.get(row[0]) ?? [];
+    if (existing.length && (!row.slice(1).some(Boolean) || existing.some(old => old.every((v,i) => row[i] === v)))) return;
+    const nameOnly = existing.find(old => !old.slice(1).some(Boolean));
+    if (nameOnly) Object.assign(nameOnly,row);
+    else {
+      existing.push(row);
+      rowsByName.set(row[0],existing);
+      materialsRows.push(row);
     }
   }
   return {
@@ -677,8 +730,8 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
       }
       const inlineMaterial = /^(?:实验材料|材料与仪器|材料|试剂|materials?)\s*[:：]\s*(.+)/i.exec(line);
       if (inlineMaterial) {
-        for (const value of inlineMaterial[1].split(/[、;；]/)) material(value);
-      } else if (section === 'materials' && !headingLevel) material(line.replace(/^[-*•]\s*/,''));
+        for (const value of inlineMaterial[1].split(/[、;；]/)) material([value.trim(),'','','','','']);
+      } else if (section === 'materials' && !headingLevel) material([line.replace(/^[-*•]\s*/,'').trim(),'','','','','']);
       last = resultLine.test(line) && !plannedLine.test(line) ? 'results' : section === 'materials' ? 'procedure' : section;
       const tag = headingLevel ? 'h'+Math.min(6,Math.max(2,headingLevel)) : 'p';
       output[last].push('<'+tag+'>'+span(line)+'</'+tag+'>');
@@ -690,8 +743,13 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
       const {html,warnings} = renderTable({columns,rows:cells.slice(1),defaultEmptyHeader:'Components',shortRowMode:'colspan',allowEmptyHeaders:true});
       for (const warning of warnings) notes.add(warning);
       output[last].push(html);
-      if (section === 'materials' && /名称|^name$/i.test(columns[0])) {
-        for (const row of cells.slice(1)) material(row[0]);
+      const indices = materialColumnIndices(columns);
+      if (indices.includes(0) && (section === 'materials' || indices.some(i => i > 0))) {
+        for (const row of cells.slice(1)) {
+          const fields = Array(6).fill('');
+          indices.forEach((index,i) => { if (index >= 0 && row[i]) fields[index] = row[i]; });
+          material(fields);
+        }
       }
     },
     figure(entry) {
@@ -714,7 +772,7 @@ function renderPage(page, rec) {
     else if (groups.length) rec.line(groups[0].map(c=>c.text.trim()).join(' '));
     groups = [];
   }
-  for (const entry of entries) {
+  for (const [index,entry] of entries.entries()) {
     if (!entry.cells) {
       flush();
       if (entry.entry) rec.figure(entry.entry);
@@ -724,8 +782,22 @@ function renderPage(page, rec) {
     const line = entry.cells.map(c=>c.text).join(' ').trim();
     if (/^(?:记录本页码|创建人|创建时间)\s*[:：]|^\d+\s*\/\s*\d+$/.test(line)) continue;
     textLines++;
+    const first = groups[0];
+    // For a lone cell, require another aligned row below it to distinguish prose after the table.
+    const next = entries[index+1]?.cells;
+    const inTable = entry.cells.length > 1 || (!sectionNames.test(line) && !resultLine.test(line) &&
+      next?.length > 1 && next.every(cell => first?.some(header => Math.abs(cell.x-header.x) <= 8)));
+    if (first && inTable && first.length > entry.cells.length && materialColumnIndices(first.map(c => c.text)).includes(0)) {
+      // Empty PDF cells have no text run. Use the header coordinates to retain column identity.
+      const positions = entry.cells.map(cell => first.findIndex(header => Math.abs(header.x-cell.x) <= 8));
+      if (positions.every(i => i >= 0) && new Set(positions).size === positions.length) {
+        const aligned = first.map(header => ({x:header.x,text:''}));
+        positions.forEach((position,i) => { aligned[position] = entry.cells[i]; });
+        groups.push(aligned);
+        continue;
+      }
+    }
     if (entry.cells.length > 1) {
-      const first = groups[0];
       if (first && (first.length !== entry.cells.length || first.some((c,i)=>Math.abs(c.x-entry.cells[i].x)>8))) flush();
       groups.push(entry.cells);
     } else { flush(); rec.line(line); }

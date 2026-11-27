@@ -160,7 +160,12 @@ function editableFields(bundle) {
 }
 
 const groupName = {title:'标题与关键词', keywords:'标题与关键词', procedureHtml:'实验步骤', resultsHtml:'实验结果'};
-const numberTokens = text => text.match(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/gi)?.join('|');
+// Compare the ordered measurements, ignoring only the spacing between a value and its unit.
+const measurementPattern = /(?:pH|OD)(?=\s*[:=：]?\s*[+-]?[\d.])|([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*(mm|cm|nm|[μµu]m|m[Ll]|[μµu][Ll]|L|mg|kg|[μµu]g|ng|g|mM|[μµu]M|nM|M|%|°C|℃|rpm|[×x]g|min|h|s|kDa|Da|OD\d*|pH)(?![a-zA-Zμµ]))?/g;
+function measurementTokens(text) {
+  return Array.from(text.matchAll(measurementPattern), ([matched, number, unit]) =>
+    number === undefined ? matched : number + (unit ? ':' + unit : '')).join('|');
+}
 const batchSize = 1200;
 
 // Split a long text node at a sentence or word boundary when possible. Offsets refer to
@@ -190,7 +195,7 @@ function batchesFor(entries) {
       batch.size += text.length;
       start = end;
     }
-    if (entry.parts.length > 1) entry.numbers = numberTokens(entry.text);
+    if (entry.parts.length > 1) entry.measurements = measurementTokens(entry.text);
   }
   return batches;
 }
@@ -250,7 +255,7 @@ function invalidEdit(text, original, apiKey) {
   if (typeof text !== 'string' || !text.trim()) return '缺少对应编号的有效文本';
   if (text.length > original.length * 4 + 1024) return '修订内容超过长度限制';
   if (/media[/\\]/i.test(text) || /<\/?[a-z][^>]*>|<!--|<!doctype/i.test(text)) return '包含图片路径或 HTML 标记';
-  if (numberTokens(text) !== numberTokens(original)) return '数值或数字格式发生改变';
+  if (measurementTokens(text) !== measurementTokens(original)) return '数值、数字格式或相邻单位发生改变';
   if (apiKey && text.includes(apiKey)) return '包含访问凭据信息';
   return '';
 }
@@ -339,17 +344,21 @@ function expectRows(rows) {
   return rows;
 }
 function outputBlock(b) {
+  if (typeof b === 'string') b = {kind:'paragraph', text:b};
   if (!b || typeof b !== 'object') throw dataError();
-  if (b.kind === 'heading' || b.kind === 'paragraph') {
-    const value = expectText(b.text);
-    if (!value.trim()) throw dataError();
-    return b.kind === 'heading' ? {kind:b.kind, level:b.level ?? 3, text:value} : {kind:b.kind, text:value};
+  const kind = b.kind ?? b.type;
+  if (kind === 'heading' || kind === 'paragraph') {
+    const value = expectText(b.text ?? b.content);
+    if (!value.trim()) return null;
+    if (kind === 'paragraph') return {kind,text:value};
+    const level = /^[1-6]$/.test(String(b.level).trim()) ? Number(b.level) : 3;
+    return {kind,level,text:value};
   }
-  if (b.kind === 'figure') return {kind:b.kind,mediaPath:expectText(b.mediaPath),alt:expectText(b.alt ?? ''),caption:expectText(b.caption ?? '')};
-  if (b.kind === 'table') {
+  if (kind === 'figure') return {kind,mediaPath:expectText(b.mediaPath),alt:expectText(b.alt ?? ''),caption:expectText(b.caption ?? '')};
+  if (kind === 'table') {
     if (!Array.isArray(b.columns) || !b.columns.length || !Array.isArray(b.rows) ||
       b.rows.some(r => !Array.isArray(r) || !r.length || r.length>b.columns.length)) throw dataError();
-    return {kind:b.kind, caption:expectText(b.caption ?? ''),columns:b.columns.map(expectText),rows:b.rows.map(r=>r.map(expectText))};
+    return {kind, caption:expectText(b.caption ?? ''),columns:b.columns.map(expectText),rows:b.rows.map(r=>r.map(expectText))};
   }
   throw dataError();
 }
@@ -451,19 +460,30 @@ function applyPatches(doc, patches, scope, targets) {
       ok = !isDeepStrictEqual(doc.materialsRows, rows);
       doc.materialsRows = rows;
     } else if ((op==='insert_start' || op==='replace_section') && whole && eligibleSection(section)) {
-      if (op==='insert_start') doc[section+'Blocks'].unshift(outputBlock(patch.block));
-      else {
+      if (op==='insert_start') {
+        const block = outputBlock(patch.block);
+        if (!block) continue;
+        doc[section+'Blocks'].unshift(block);
+      } else {
         if (!Array.isArray(patch.blocks)) throw dataError();
-        doc[section+'Blocks'] = patch.blocks.map(outputBlock);
+        const blocks = patch.blocks.map(outputBlock).filter(Boolean);
+        if (patch.blocks.length && !blocks.length) continue;
+        doc[section+'Blocks'] = blocks;
       }
       ok = true;
     } else if (at && eligibleSection(at.section) && (whole || targets.has(id))) {
       if (op==='delete_block') at.list.splice(at.index,1);
       else if (op==='replace_block') {
-        const replacement = {...outputBlock(patch.block),id};
+        const block = outputBlock(patch.block);
+        if (!block) continue;
+        const replacement = {...block,id};
         if (isDeepStrictEqual(replacement,at.list[at.index])) continue;
         at.list[at.index] = replacement;
-      } else if (op==='insert_after') at.list.splice(at.index+1,0,outputBlock(patch.block));
+      } else if (op==='insert_after') {
+        const block = outputBlock(patch.block);
+        if (!block) continue;
+        at.list.splice(at.index+1,0,block);
+      }
       else if (op==='move_block') {
         const dest = patch.toSection ?? patch.to ?? section;
         const anchor = patch.afterId == null ? null : locate(patch.afterId);
@@ -544,9 +564,9 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
           if (!reason) {
             part.result = part.text.match(/^\s*/)[0] + value.trim() + part.text.match(/\s*$/)[0];
             if (part.entry.parts.length > 1 && part.result !== part.text &&
-                numberTokens(part.entry.parts.map(p=>p.result).join('')) !== part.entry.numbers) {
+                measurementTokens(part.entry.parts.map(p=>p.result).join('')) !== part.entry.measurements) {
               part.result = part.text;
-              reason = '拼接长段后数值或数字格式发生改变';
+              reason = '拼接长段后数值、数字格式或相邻单位发生改变';
             }
           }
           const status = reason ? 'kept_original' : part.result === part.text ? 'unchanged' : 'updated';
@@ -588,7 +608,8 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   }
   async function structureDetailed(bundle, options={}) {
     const doc = bundleToBlocks(bundle);
-    const batches = structureBatches(doc,options.supplementalNotes ?? '');
+    const supplementalNotes = options.supplementalNotes ?? '';
+    const batches = structureBatches(doc,supplementalNotes);
     const ask = await structuredRequest(structureFormat,options);
     const structured = {...doc,metadata:{...doc.metadata},procedureBlocks:[],resultsBlocks:[],materialsRows:[]};
     const notes = new Set(), explanations=new Set(), materials=new Set();
@@ -600,33 +621,48 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       return stable.get(key);
     }
     for (const b of [...doc.procedureBlocks,...doc.resultsBlocks]) identity(b).push(b);
+    const hasBody = block => ['heading','paragraph','table'].includes(block.kind);
+    const emptyBody = () => new AiError('本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。');
     let completed=0;
     const total = batches.reduce((n,b)=>n+b.length,0);
     for (const [i, items] of batches.entries()) {
       const progress = {batch:i+1,totalBatches:batches.length,completed,total,section:'智能归类与排版'};
       await options.onProgress?.({...progress,type:'batch_start'});
       const answer = await ask({metadata:doc.metadata, auditNotes:doc.auditNotes, mediaPaths:doc.media.map(m=>m.mediaPath),
-        items, batch:i+1, totalBatches:batches.length},progress);
-      explanations.add(expectText(answer.explanation));
+        items, ...(batches.length > 1 ? {supplementalNotes} : {}), batch:i+1, totalBatches:batches.length},progress);
+      const explanation = expectText(answer.explanation ?? '');
+      if (explanation) explanations.add(explanation);
       if (!i) {
-        structured.metadata.title = expectText(answer.title);
-        structured.metadata.keywords = Array.isArray(answer.keywords) ? answer.keywords.map(expectText).join('、') : expectText(answer.keywords);
+        if (answer.title != null) structured.metadata.title = expectText(answer.title);
+        if (answer.keywords != null) structured.metadata.keywords = Array.isArray(answer.keywords)
+          ? answer.keywords.map(expectText).join('、') : expectText(answer.keywords);
       }
-      for (const row of expectRows(answer.materialsRows)) {
-        const key=JSON.stringify(row);
-        if (!materials.has(key)) { materials.add(key); structured.materialsRows.push(row); }
-      }
+      let returnedBody = false;
       for (const section of sections) {
-        if (!Array.isArray(answer[section])) throw dataError();
-        for (const b of answer[section]) {
+        const list = answer[section] ?? answer[section+'Blocks'] ?? [];
+        if (!Array.isArray(list)) throw dataError();
+        for (const b of list) {
           const next=outputBlock(b);
+          if (!next) continue;
+          returnedBody ||= hasBody(next);
           const original=identity(next).shift();
           structured[section+'Blocks'].push(original ?? next);
         }
       }
-      if (!Array.isArray(answer.notes)) throw dataError();
-      answer.notes.forEach(n=>notes.add(expectText(n)));
+      if (!returnedBody && items.some(hasBody)) throw emptyBody();
+      const rows = answer.materialsRows ?? answer.materials ?? items.filter(item=>item.section==='materials').map(item=>item.row);
+      for (const row of expectRows(rows)) {
+        const key=JSON.stringify(row);
+        if (!materials.has(key)) { materials.add(key); structured.materialsRows.push(row); }
+      }
+      const batchNotes = typeof answer.notes === 'string' ? [answer.notes] : answer.notes ?? [];
+      if (!Array.isArray(batchNotes)) throw dataError();
+      batchNotes.forEach(n=>notes.add(expectText(n)));
       completed+=items.length;
+    }
+    if (!sections.some(section=>structured[section+'Blocks'].some(hasBody)) &&
+        (sections.some(section=>doc[section+'Blocks'].some(hasBody)) || doc.materialsRows.length && !structured.materialsRows.length)) {
+      throw emptyBody();
     }
     structured.auditNotes = [...new Set([...doc.auditNotes,...notes])];
     const result = blocksToBundle(structured,bundle);
@@ -639,7 +675,13 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     const doc = bundleToBlocks(bundle);
     const ids = new Set([...doc.procedureBlocks,...doc.resultsBlocks].map(b=>b.id));
     if (!Array.isArray(targetBlockIds)) throw new AiError('所选区块格式无效。');
-    const mentions = Array.from(message.matchAll(/@([PR][1-9]\d*)\b/gi),m=>m[1].toUpperCase());
+    const blockMentions = value => Array.from(value.matchAll(/@([PR][1-9]\d*)\b/gi),m=>m[1].toUpperCase());
+    let mentions = blockMentions(message);
+    const confirmation = /^(?:请|就)?(?:(?:应用|采纳|执行)(?:(?:刚才|上述|以上|前面)的?)?(?:修改|调整|建议|改动|方案|补丁)?|按(?:刚才|之前|上面)(?:说的|的建议|的方案)?(?:改|修改|执行))[。！!\s]*$/;
+    if (!targetBlockIds.length && !mentions.length && confirmation.test(message.trim())) {
+      const previous = history.findLast(m=>m?.role === 'user' && typeof m.content === 'string');
+      if (previous) mentions = blockMentions(previous.content);
+    }
     const targets = new Set(targetBlockIds.length ? targetBlockIds : mentions);
     if ([...targets].some(id=>!ids.has(id))) throw new AiError('所选区块不存在，请刷新后重选。');
     const ask = await structuredRequest(chatFormat,options);
@@ -650,12 +692,13 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     if (!Array.isArray(answer.patches)) throw dataError();
     // A model can answer an information request and still attach an unsolicited edit.
     // Explicit read-only phrasing must win over any generated patch payload.
-    const clauses = message.split(/[，,。！？!?；;\n]/).map(s=>s.trim());
+    const clauses = message.split(/[，,。！？!?；;\n]|然后|并且|(?<!合)并/).map(s=>s.trim());
     const noEdits = clauses.some(s=>/(?:不要|无需|不必|请勿)(?:修改|改动|编辑|调整)(?:本文档|文档|稿件|草稿|本稿|原稿|原文|正文|记录|任何内容)?$/.test(s));
-    const requestsEdit = clauses.some(s=>/^(?:请(?!问)|帮我|同时|顺便|再把|再将|把|将)/.test(s) &&
-      !/(?:不要|无需|不必|请勿)/.test(s) && /改成|改为|修改|整理|新增|改写|调整|删除|移动|转为|替换|润色/.test(s));
-    const asksQuestion = /^(?:请问|为什么|为何|如何理解|怎么理解|哪里|哪一|what\b|why\b|where\b)/i.test(message.trim());
-    const asksOnlyForAnswer = /(?:仅|只)(?:需|想|要|用)?(?:问|解释|回答|说明|分析|查看)/.test(message);
+    const diagnostic = /^(?:(?:请|帮我|先|再|仅|只|一下)\s*)*(?:检查|核对|审阅|解释|说明|分析|查看|回答)/;
+    const editVerb = /改成|改为|修改|整理|新增|改写|调整|删除|移动|转为|替换|润色|应用|采纳|执行|移到|挪到|放到|归入|归到|合并|拆分|补充|添加|重排|排版/;
+    const requestsEdit = clauses.some(s=>!diagnostic.test(s) && !/(?:不要|无需|不必|请勿|是否|需要.*吗|请问|为什么|为何|如何|怎么|哪些|哪一)/.test(s) && editVerb.test(s));
+    const asksQuestion = /^(?:请问|为什么|为何|如何|怎么|哪里|哪一|what\b|why\b|where\b)|[？?]/i.test(message.trim());
+    const asksOnlyForAnswer = clauses.some(s=>diagnostic.test(s)) || /(?:仅|只)(?:需|想|要|用)?(?:问|解释|回答|说明|分析|查看)/.test(message);
     const readOnly = noEdits || !requestsEdit && (asksOnlyForAnswer || asksQuestion);
     const {appliedCount,warnings} = applyPatches(doc,readOnly ? [] : answer.patches,scope,targets);
     if (options.signal?.aborted) throw cancelled();

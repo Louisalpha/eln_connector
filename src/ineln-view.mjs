@@ -397,6 +397,7 @@ function wireModules(collection) {
         componentType:textValue(info.component_type ?? record.componentType ?? record.component_type),
         name:textValue(info.name ?? record.name ?? record.module_name ?? record.title ?? content.name ?? content.title),
         editorHtml:textValue(record.editorHtml ?? content.html ?? (dataType === 'editor_data' && typeof data === 'string' ? data : '')),
+        ...(dataType === 'editor_data' ? { links:structuredClone(record.links ?? content.links ?? []) } : {}),
         defineHeaders:structuredClone(defineHeaders), defineRows:structuredClone(defineRows),
         uploadedFiles:files.map(file => ({ fileId:textValue(file.fileId ?? file.file_id ?? file.id),
           fileName:textValue(file.fileName ?? file.file_name ?? file.name) })),

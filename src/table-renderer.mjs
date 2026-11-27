@@ -1,3 +1,19 @@
+const materialFields = [
+  /^(?:name|(?:material|reagent|instrument|equipment) name|materials?|reagents?|instruments?|equipment|(?:chromatography )?column|名称|品名|试剂名称|名称及规格|材料名称|仪器名称|材料|试剂|仪器)$/i,
+  /^(?:batch(?: no| number)?|lot(?: no| number)?|批号|批次)$/i,
+  /^(?:specs?|specifications?|规格|规格参数)$/i,
+  /^(?:item(?:\s*\/\s*model| no| number)?|model|cat(?:alog(?:ue)?)?(?: no| number)?|型号|货号|货号\s*[/／]\s*型号)$/i,
+  /^(?:manufacturer|supplier|vendor|brand|生产厂家|厂家|制造商|供应商|品牌)$/i,
+  /^(?:remarks?|notes?|备注|说明)$/i,
+];
+
+export function materialColumnIndices(headers) {
+  return headers.map(header => {
+    const label = header.trim().replace(/[.。:：\s]+$/g,'').replace(/\s+/g,' ');
+    return materialFields.findIndex(pattern => pattern.test(label));
+  });
+}
+
 const presets = {
   'nucleic-acid': [
     'Sample', 'Conc. (ng/μL)', 'A260/A280', 'A260/A230',

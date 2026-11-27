@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { compileDocxFile } from './docx-record-compiler.mjs';
 import { createAuthSession, MfaRequiredError } from './ineln-auth.mjs';
 import { prepareAttachments, resolveExperiment, uploadAttachment } from './ineln-targets-attachments.mjs';
-import { createInElnClient, decodeTempData, DraftSaveUnconfirmedError, isObject, parseExperimentViewResponse, receiptMatchesRecord, recordId, safeImageUrl } from './ineln-protocol.mjs';
+import { checkDraftAcknowledgement, comparisonBase, comparisonEvidence, completeBaseControls, createInElnClient, decodeTempData, DraftSaveUnconfirmedError, hiddenControlsMatch, isObject, MAX_UPLOADED_IMAGE_URL_BYTES, parseExperimentViewResponse, preflightTempData, recordId, safeImageUrl } from './ineln-protocol.mjs';
 import { associationFields, extractReloadEditorHtml, htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
 
 const targets = [
@@ -64,12 +64,12 @@ function inspectImages(html, manifest, inlineSources, referenced) {
   return images;
 }
 
-function replaceSources(html, replacements, urls) {
+function replaceSources(html, replacements, urls, preflight) {
   let offset = 0;
   const fragments = [];
   for (const { start, end, quote, src, reuseUrl, local } of replacements) {
     if (!local) continue;
-    const url = (reuseUrl ?? urls.get(src)).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+    const url = (reuseUrl ?? urls.get(src) ?? (preflight ? src : undefined)).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
     fragments.push(html.slice(offset, start), quote ? url : '"' + url + '"');
     offset = end;
   }
@@ -215,7 +215,7 @@ function makeModule(mod, target, position, rows, html) {
   } else {
     info.height = '250';
     info.config = JSON.stringify({ is_home_page_dir: false });
-    data = { html: html[target.role], links: [] };
+    data = { html: html[target.role], links: mod.links ?? [] };
   }
   return { info, data };
 }
@@ -226,6 +226,7 @@ function inspectEditor(html, baseUrl) {
   const structure = [];
   for (const node of htmlElements(root)) {
     const { tag, attrs } = node;
+    if (/^h[1-6]$/.test(tag)) structure.push([tag, htmlText(node).replace(/\s+/g, ' ').trim()]);
     if (tag === 'a') {
       let destination = attrs.href ?? null;
       if (destination !== null) {
@@ -264,16 +265,6 @@ function inspectEditor(html, baseUrl) {
   return { structure, metrics, text: htmlText(root).replace(/\s+/g, ' ').trim() };
 }
 
-function expectedAttachments(original, added) {
-  const expected = [...original];
-  for (const item of added) {
-    const prior = expected.find(f => f.fileId === item.fileId);
-    if (prior && prior.fileName !== item.fileName) fail('Attachment identity collision.');
-    if (!prior) expected.push(item);
-  }
-  return expected;
-}
-
 function checkFiles(files, expected) {
   const pairs = list => list.map(f => JSON.stringify([f.fileId, f.fileName])).sort();
   if (!isDeepStrictEqual(pairs(files), pairs(expected))) fail('Readback attachments differ.');
@@ -297,8 +288,7 @@ function readbackEvidence(response, parsed) {
   if (html !== undefined) {
     const nodes = htmlElements(parseHtml(html));
     const hasClass = (n,key) => (n.attrs.class || '').split(/\s+/).includes(key);
-    const controls = nodes.filter(n => ['input','textarea','select'].includes(n.tag));
-    if (!['title','keywords','book_id','exp_page'].every(k => controls.some(n => n.attrs.name === k || n.attrs.id === k))) return false;
+    if (!completeBaseControls(nodes)) return false;
     const lines = nodes.filter(n => hasClass(n,'modul_line'));
     const complete = lines.length === 4 && lines.every((line, i) => {
       const children = htmlElements(line), mod = parsed.modules[i];
@@ -382,6 +372,33 @@ async function publish(options, state) {
     if (value != null && typeof value !== 'string') fail('Draft title and keywords must be strings.');
     if (options[key] != null || value) overrides[key] = value;
   }
+  function editorContent(preflight = false) {
+    return {
+      procedure: replaceSources(bundle.procedureHtml, media.procedure, media.urls, preflight),
+      results: replaceSources(bundle.resultsHtml, media.results, media.urls, preflight),
+    };
+  }
+  function makePayload(baseData, modules, roles, html, pendingModules) {
+    const base = { ...baseData, title: overrides.title ?? baseData.title ?? '', keywords: overrides.keywords ?? baseData.keywords ?? '' };
+    if (!Object.hasOwn(base, 'company_id') && options.companyId != null) base.company_id = String(options.companyId);
+    const ordered = modules.map(mod => [mod, targets.find(target => roles.get(target.role) === mod)]);
+    for (const target of pendingModules) {
+      ordered.push([{ relayId: ordered.length + 1 }, target]);
+    }
+    return { base_data: base, module_data: ordered.map(([mod, target], i) => makeModule(mod, target, i + 1, rows, html)) };
+  }
+  function checkSize(baseData, modules, roles, pendingModules) {
+    const references = [...media.procedure, ...media.results].filter(ref => ref.local && !ref.reuseUrl && !media.urls.has(ref.src));
+    // An ampersand can become five UTF-8 bytes in an HTML attribute. Reserve
+    // the complete bound per occurrence, including repeated uses in both editors.
+    const unknownBytes = references.length * 5 * MAX_UPLOADED_IMAGE_URL_BYTES + pendingModules.length * 1024;
+    preflightTempData(makePayload(baseData, modules, roles, editorContent(true), pendingModules), unknownBytes);
+  }
+  // New records and damaged material modules may require a write before any
+  // view exists. Size-check the complete local content before those writes too.
+  if (options.createNewPage === true || options.repairMaterialsRelayId !== undefined) {
+    checkSize({experiment_id: options.expId ?? '', book_id: options.bookId ?? ''}, [], new Map(), targets);
+  }
   const authSession = options.authSession ?? ((options.credentials || options.account || options.password) && createAuthSession(options));
   const client = options.client ?? createInElnClient({...options, authSession});
   if (options.repairMaterialsRelayId !== undefined && options.expId == null) fail('Repair requires an explicit record ID.');
@@ -429,6 +446,7 @@ async function publish(options, state) {
   }
   if (options.reuseExistingImages === true) uploads = await reuseEditorImages(media, roles, uploads, client);
   const missing = targets.filter(target => !roles.has(target.role));
+  checkSize(draft.base_data, draft.modules, roles, missing);
   for (const [i, target] of missing.entries()) {
     state.writing = true;
     await client.addModule({ expId, name: target.name, componentId: target.componentId,
@@ -446,6 +464,7 @@ async function publish(options, state) {
     }
     draft = updated;
     roles = newRoles;
+    checkSize(draft.base_data, draft.modules, roles, []);
   }
   if (roles.size !== targets.length) fail('Draft modules were not mounted. Re-read the draft before retrying.');
   for (const upload of uploads) {
@@ -453,34 +472,20 @@ async function publish(options, state) {
     const { url } = await client.uploadEditorImage(upload);
     media.urls.set(upload.key, url);
   }
-  const html = {
-    procedure: replaceSources(bundle.procedureHtml, media.procedure, media.urls),
-    results: replaceSources(bundle.resultsHtml, media.results, media.urls),
-  };
-  const base = { ...draft.base_data,
-    title: overrides.title ?? draft.base_data.title ?? '', keywords: overrides.keywords ?? draft.base_data.keywords ?? '',
-  };
-  if (!Object.hasOwn(base, 'company_id') && options.companyId != null) base.company_id = String(options.companyId);
-  const payload = { base_data: base, module_data: draft.modules.map((mod, i) =>
-    makeModule(mod, targets.find(target => roles.get(target.role) === mod), i + 1, rows, html)) };
-  const attached = [];
-  for (const attachment of attachments) {
-    state.writing = true;
-    attached.push(await uploadAttachment(client, roles.get('attachments').relayId, attachment));
-  }
-  const expectedFiles = expectedAttachments(roles.get('attachments').uploadedFiles, attached);
-  let baseline = draft;
-  let beforeEditors;
-  if (authSession) {
-    if (attached.length) {
-      baseline = await read();
-      const prepared = structuredClone(draft);
-      identifyModules(prepared.modules).get('attachments').uploadedFiles = identifyModules(baseline.modules).get('attachments')?.uploadedFiles;
-      if (!isDeepStrictEqual(prepared, baseline)) fail('Draft changed while uploading attachments.');
+  const html = editorContent();
+  const payload = makePayload(draft.base_data, draft.modules, roles, html, []);
+  const originalFiles = roles.get('attachments').uploadedFiles;
+  const boundNames = new Set(originalFiles.map(file => file.fileName));
+  const attachmentsSkipped = [];
+  const toUpload = attachments.filter(file => {
+    if (!options.allowDuplicateAttachmentNames && boundNames.has(file.fileName)) {
+      attachmentsSkipped.push(file.fileName);
+      return false;
     }
-    checkFiles(identifyModules(baseline.modules).get('attachments').uploadedFiles, expectedFiles);
-    beforeEditors = await reloadEditors(client, roles);
-  }
+    boundNames.add(file.fileName);
+    return true;
+  });
+  const beforeEditors = authSession && await reloadEditors(client, roles);
   async function reconcile() {
     if (!beforeEditors) fail('Original draft contents are unavailable for comparison.');
     const current = await read();
@@ -489,46 +494,76 @@ async function publish(options, state) {
     // Compare both the view and the independent editor reload. Any discrepancy
     // makes a retry unsafe, including concurrent changes outside the edited fields.
     const snapshot = d => d.modules.map(({editorHtml, defineRows, defineHeaders, ...identity}) => identity);
-    if (!evidence.has(current) || !evidence.has(baseline) ||
-        !isDeepStrictEqual(snapshot(current), snapshot(baseline)) || current.tabName !== baseline.tabName ||
+    if (!evidence.has(current) || !evidence.has(draft) ||
+        !isDeepStrictEqual(snapshot(current), snapshot(draft)) || current.tabName !== draft.tabName ||
         !Object.hasOwn(current.base_data, 'title') || !Object.hasOwn(current.base_data, 'keywords') ||
-        expectedFiles.some(f => !f.fileId || !f.fileName)) fail('Incomplete or changed draft after login.');
+        originalFiles.some(f => !f.fileId || !f.fileName)) fail('Incomplete or changed draft after login.');
     for (const role of ['procedure', 'results']) {
       if (actualRoles.get(role).editorHtml !== reloaded[role]) fail('Editor view and reload disagree.');
     }
-    if (isDeepStrictEqual(current.base_data, base) && isDeepStrictEqual(reloaded, html)) {
+    const comparable = { ...current, base_data: comparisonBase(current.base_data) };
+    if (isDeepStrictEqual(comparable.base_data, comparisonBase(payload.base_data)) && isDeepStrictEqual(reloaded, html) &&
+        hiddenControlsMatch(evidence.get(draft), evidence.get(current))) {
       try {
-        await verifyDraft(client, () => current, baseline, payload, html, rows, expectedFiles, reloaded);
+        await verifyDraft(client, () => current, draft, payload, html, rows, originalFiles, reloaded);
         return 'saved';
       } catch (error) { if (!(error instanceof PublicationError)) throw error; }
     }
-    if (isDeepStrictEqual(baseline, current) && isDeepStrictEqual(beforeEditors, reloaded) &&
-        isDeepStrictEqual(evidence.get(current), evidence.get(baseline))) return 'unchanged';
+    if (isDeepStrictEqual({ ...draft, base_data: comparisonBase(draft.base_data) }, comparable) && isDeepStrictEqual(beforeEditors, reloaded) &&
+        isDeepStrictEqual(comparisonEvidence(evidence.get(current)), comparisonEvidence(evidence.get(draft)))) return 'unchanged';
     fail('Draft changed partially or concurrently after login. Inspect the page before retrying.');
   }
-  let receiptConfirmed = true;
+  let receiptConfirmed = true, receiptRecovered = false;
   try {
     state.writing = true;
-    const receipt = await client.saveExperimentDraft(payload, {reconcile});
-    if (!receiptMatchesRecord(receipt, expId)) fail('Unexpected record in save receipt. Check the draft before retrying.');
+    const receipt = checkDraftAcknowledgement(await client.saveExperimentDraft(payload, {reconcile}), expId);
+    receiptRecovered = Boolean(receipt?.recovered);
+    receiptConfirmed = !receiptRecovered;
   } catch (error) {
     if (!(error instanceof DraftSaveUnconfirmedError)) throw error;
     if (options.verify === false) fail(error.message);
     receiptConfirmed = false;
   }
-  const summary = { saved: true, verified: false, expId, tabName:draft.tabName, modulesAdded: missing.length, imagesUploaded: uploads.length, attachmentsUploaded: attached.length };
-  if (options.verify === false && !attached.length) return client.assertSafeResult(summary);
-  try {
-    const readback = await verifyDraft(client, readComplete, draft, payload, html, rows, expectedFiles);
-    const verified = { ...summary, verified: true, readback };
-    if (!receiptConfirmed) Object.assign(verified, { saved: null, receiptConfirmed: false });
-    client.assertSafeResult(verified);
-    return verified;
-  } catch (error) {
-    if (!receiptConfirmed) fail('Draft save unconfirmed. Check the record before retrying.');
-    if (error instanceof PublicationError) throw error;
-    fail('Draft save was accepted but readback could not be verified.');
+  const summary = { saved: receiptConfirmed || receiptRecovered ? true : null, receiptConfirmed, receiptRecovered,
+    verified: false, expId, tabName:draft.tabName, modulesAdded: missing.length, imagesUploaded: uploads.length,
+    attachmentsUploaded: 0, attachmentsSkipped };
+  let readback;
+  if (!receiptConfirmed || toUpload.length) {
+    try { readback = await verifyDraft(client, readComplete, draft, payload, html, rows, originalFiles); }
+    catch (error) {
+      if (!receiptConfirmed) fail('Draft save unconfirmed. Check the record before retrying.');
+      if (error instanceof PublicationError) throw error;
+      fail('Draft save was accepted but readback could not be verified.');
+    }
   }
+  if (!readback && options.verify === false && !toUpload.length) return client.assertSafeResult(summary);
+  const added = [];
+  const boundFileIds = new Set(originalFiles.map(file => file.fileId));
+  for (const attachment of toUpload) {
+    const file = await uploadAttachment(client, roles.get('attachments').relayId, attachment, {boundFileIds});
+    added.push(file);
+    boundFileIds.add(file.fileId);
+  }
+  async function readWithAttachments() {
+    let latest = await readComplete();
+    for (let retry = 0; retry < 2; retry++) {
+      const files = identifyModules(latest.modules).get('attachments')?.uploadedFiles;
+      if (!files || added.every(item => files.some(file => file.fileId === item.fileId))) break;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      latest = await readComplete();
+    }
+    return latest;
+  }
+  if (!readback || added.length) {
+    try {
+      readback = await verifyDraft(client, added.length ? readWithAttachments : readComplete, draft,
+        payload, html, rows, [...originalFiles, ...added]);
+    } catch (error) {
+      if (error instanceof PublicationError) throw error;
+      fail('Draft save was accepted but readback could not be verified.');
+    }
+  }
+  return client.assertSafeResult({ ...summary, attachmentsUploaded: added.length, verified: true, readback });
 }
 
 async function cliOptions(args) {

@@ -57,7 +57,7 @@ test('Node packaging uses the same 20 project files and single-file cleanup as t
   assert.equal(new Set(expected).size, 20);
   assert.deepEqual(PORTABLE_SOURCES.map(file => file.replaceAll('\\', '/')).sort(), expected.sort());
   assert.ok(node.includes('鹰谷实验记录助手.exe'));
-  assert.doesNotMatch(node, /\b(?:rmSync|rm|rmdir)\s*\(/);
+  assert.doesNotMatch(node, /\b(?:rm(?:Sync)?|rmdir)\s*\(/);
   for (const match of node.matchAll(/\brmdirSync\s*\(([^)]*)\)/g)) assert.doesNotMatch(match[1], /,|recursive/);
   assert.doesNotMatch(node, /(?:Remove-Item\b[^\r\n]*-Recurse|\brm\s+-rf\b|\b(?:rd|del)\s+\/s\b)/i);
 });

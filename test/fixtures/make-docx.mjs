@@ -75,6 +75,12 @@ export function colloquialDocx() {
     p('结果：测得折痕间距为 8 mm。'),picture('rBody'),p('记录操作日志。')]);
 }
 
+export function mixedMetadataDocx() {
+  const ledger = table([['Title','Keywords'],['Fictional paper folds','paper'],['Mark','Observation'],
+    ['Paper strip','37 mm fold'],['Researcher','Paper operator']]);
+  return packBody([ledger.replace(p('Fictional paper folds'),p('Fictional paper folds') + picture('rBody'))]);
+}
+
 export function syntheticDocx({ pictureInTable = false, pictureInHeader = false } = {}) {
   const panels = table([['Panel', 'Figure'], ['Fraction A2', ''], ['Fraction A3', '']]);
   let resultFigure = picture('rBody');

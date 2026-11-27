@@ -10,6 +10,37 @@ import { compilePdfBuffer, compileTextBuffer } from '../src/pdf-record-compiler.
 
 import { bin, utf, stream, pdfWriter, ordinary } from './fixtures/make-pdf.mjs';
 
+test('PDF simple font Differences remap successive character codes and flag unknown glyphs', () => {
+  const w = pdfWriter();
+  w.obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
+  w.obj(2,'<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  w.obj(3,'<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>');
+  w.obj(4,stream('','BT /F 10 Tf (Grade A: BCD EF) Tj ET'));
+  w.obj(5,'<< /Type /Font /Subtype /Type1 /Encoding 6 0 R >>');
+  w.obj(6,'<< /BaseEncoding /WinAnsiEncoding /Differences [65 /B /alpha /plusminus /three 69 /uni7EB8 /UnknownPaperGlyph] >>');
+  w.trailer();
+  const b = compilePdfBuffer(w.bytes());
+  assert.match(b.procedureHtml,/Grade B: α±3 纸�/);
+  assert.ok(b.auditNotes.some(note => note.includes('缺少 Unicode 映射')));
+});
+
+test('PDF materials follow reordered column headers, retain repeated batches and leave absent cells empty', () => {
+  const w = pdfWriter();
+  w.obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
+  w.obj(2,'<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  w.obj(3,'<< /Type /Page /Parent 2 0 R /Resources << /Font << /F << /Encoding /WinAnsiEncoding >> >> >> /Contents 4 0 R >>');
+  const rows = [['实验材料'],['批号','生产厂家','名称','备注','货号 / 型号','规格'],
+    ['A7','虚构纸厂','蓝纸','裁边','P-2','37 mm'],['','','纸盒'],['B8','','蓝纸','','','39 mm']];
+  const body = rows.flatMap((row,y) => row.flatMap((value,x) =>
+    value ? ['1 0 0 1 '+(20+x*90)+' '+(600-y*24)+' Tm '+utf(value)+' Tj'] : []));
+  w.obj(4,stream('', 'BT /F 10 Tf '+body.join(' ')+' ET'));
+  w.trailer();
+  const b = compilePdfBuffer(w.bytes());
+  assert.deepEqual(b.materialsRows,[['蓝纸','A7','37 mm','P-2','虚构纸厂','裁边'],
+    ['纸盒','','','','',''],['蓝纸','B8','39 mm','','','']]);
+  assert.match(b.procedureHtml,/firstRow/);
+});
+
 test('traditional xref reads page fonts/CMap, transformed form, coordinate table, RGB predictor PNG and manual annotation text', () => {
   const {w} = ordinary();
   const b = compilePdfBuffer(w.bytes(),{fileName:'折纸.pdf',localMediaReferences:true});

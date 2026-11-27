@@ -10,7 +10,7 @@ import { renderTable } from './table-renderer.mjs';
 import { materialFields, publishDocxHeadless, PublicationError } from './ineln-headless-publisher.mjs';
 import { moduleTypeFromComponentId } from './ineln-view.mjs';
 import { listTargets } from './ineln-targets-attachments.mjs';
-import { createAuthSession, DEFAULT_AUTH_BASE, DEFAULT_ELN_BASE } from './ineln-auth.mjs';
+import { AuthError, createAuthSession, DEFAULT_AUTH_BASE, DEFAULT_ELN_BASE } from './ineln-auth.mjs';
 import { createCredentialStore } from './credential-store.mjs';
 
 class ToolError extends Error {}
@@ -98,6 +98,11 @@ function readDraft(response) {
     }
   }
   if (candidates.length !== 1) fail('Unrecognized or ambiguous view schema. Verify the wire layout locally.');
+  for (const source of [response, response?.data, candidates[0], candidates[0].base_data]) {
+    if (['edit','editable'].some(key => [false,0,'0','false'].includes(source?.[key]))) {
+      fail('The record is read-only. Draft save was refused.');
+    }
+  }
   return { base_data: candidates[0].base_data, module_data: candidates[0].module_data };
 }
 
@@ -439,7 +444,7 @@ async function dispatch(req, deps) {
       const wanted = req.params?.protocolVersion;
       return result({
         protocolVersion: supportedVersions.includes(wanted) ? wanted : supportedVersions[0],
-        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.0.0' },
+        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.0.1' },
       });
     }
     case 'ping': return result({});
@@ -471,10 +476,11 @@ async function dispatch(req, deps) {
             const c = options.credentials;
             const accountKey = createHash('sha256').update(JSON.stringify([options.authBase, options.elnBase ?? options.baseUrl,
               args.credential_store_path, !args.credentials, c.account, c.password, c.mfaKey])).digest('hex');
-            const pending = deps.pendingMfa?.accountKey === accountKey ? deps.pendingMfa.session : undefined;
-            const session = pending ?? createAuthSession(options);
-            deps.pendingMfa = undefined;
+            if (deps.pendingMfa?.accountKey !== accountKey) deps.pendingMfa = undefined;
+            const pending = deps.pendingMfa?.session;
+            const session = pending ?? (deps.createAuthSession ?? createAuthSession)(options);
             const continued = pending && await session.login({mfaCodeInfo:c.mfaCodeInfo});
+            if (pending && !continued?.mfaRequired) deps.pendingMfa = undefined;
             value = continued?.mfaRequired ? continued : await action({...options, authSession:session});
             session.assertSafeResult(value);
             if (value?.mfaRequired) deps.pendingMfa = {accountKey, session};
@@ -482,7 +488,9 @@ async function dispatch(req, deps) {
         } else value = await save(args, deps.client ?? createInElnClient());
         return result(textResult(value));
       } catch (error) {
-        return result({ isError: true, content: [{ type: 'text', text: error instanceof ToolError || error instanceof PublicationError ? error.message : 'Local tool failed. Check inputs and settings locally.' }] });
+        const message = error instanceof ToolError || error instanceof PublicationError || error instanceof AuthError
+          ? error.message : 'Local tool failed. Check inputs and settings locally.';
+        return result({ isError: true, content: [{ type: 'text', text: message }] });
       }
     }
     default: return rpcError(id, -32601, 'Method not found');

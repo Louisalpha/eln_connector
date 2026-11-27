@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
-import { createLocalAiAssistant } from '../src/local-ai-assistant.mjs';
+import { AiError, createLocalAiAssistant } from '../src/local-ai-assistant.mjs';
 import { extractTemplateSummary } from '../src/record-blocks.mjs';
 
 const bundle={metadata:{title:'虚构折纸记录',keywords:'纸'},materialsRows:[],procedureHtml:'<p>取 2.50 张纸</p><p>测得折痕清晰</p>',
@@ -100,8 +100,11 @@ test('long structure batches and full selected chat target retain the complete o
   const long='虚构说明'.repeat(6800)+'尾部记录';
   const big={...bundle,procedureHtml:'<p>'+long+'</p><p>尾段</p>'};
   const {ai,requests}=await fixture(t,input=>input.message?{reply:'查看完毕',patches:[]}:structuredAnswer);
-  await ai.structureDetailed(big,{});
+  const supplementalNotes = '纸样标题需要注明折痕，保留原图';
+  await ai.structureDetailed(big,{supplementalNotes});
   assert.ok(requests.length>1);
+  assert.ok(requests.every(r=>r.input.supplementalNotes===supplementalNotes));
+  assert.ok(requests.some(r=>r.input.items.some(item=>item.text===supplementalNotes)));
   assert.equal(requests.flatMap(r=>r.input.items.filter(item=>item.id==='P1').map(item=>item.text)).join(''),long);
   await ai.chatRevise(big,{message:'解释这一段',targetBlockIds:['P1']});
   assert.ok(requests.at(-1).input.outline.includes(long));
@@ -133,4 +136,75 @@ test('a qualified instruction to preserve measurements still allows the requeste
   assert.equal(local.blocks.procedureBlocks[0].kind,'table');
   assert.equal(local.blocks.procedureBlocks[1].text,'测得折痕清晰');
   assert.ok(!local.warnings.some(w=>w.includes('数值')));
+});
+
+test('structure accepts local model field aliases, strings, numeric heading levels and optional metadata',async t=>{
+  const {ai}=await fixture(t,()=>({materials:[['虚构纸样','','','','','']],procedureBlocks:[' ',{type:'paragraph',content:'取 2.50 张纸'}],
+    resultsBlocks:[{type:'heading',level:'2',content:'折痕观察'},{kind:'heading',level:'12',text:'纸样'},'测得折痕清晰'],notes:'请核对纸样'}));
+  const result=await ai.structureDetailed(bundle);
+  assert.deepEqual(result.bundle.metadata,bundle.metadata);
+  assert.equal(result.explanation,'');
+  assert.deepEqual(result.notes,['请核对纸样']);
+  assert.deepEqual(result.blocks.procedureBlocks.map(b=>b.text),['取 2.50 张纸']);
+  assert.deepEqual(result.blocks.resultsBlocks.slice(0,3).map(b=>[b.kind,b.level,b.text]),[
+    ['heading',2,'折痕观察'],['heading',3,'纸样'],['paragraph',undefined,'测得折痕清晰']]);
+  assert.deepEqual(result.blocks.materialsRows,[['虚构纸样','','','','','']]);
+});
+
+test('structure rejects a body lost from either section or a later batch, including figure-only replies',async t=>{
+  let emptyFrom=1;
+  const {ai}=await fixture(t,input=>input.batch<emptyFrom ? structuredAnswer :
+    {title:'虚构新标题',materials:[],procedureBlocks:['  '],results:[{kind:'figure',mediaPath:'media/fold.png'}]});
+  const expected={name:'AiError',message:'本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。'};
+  for (const source of [bundle,{...bundle,procedureHtml:'',resultsHtml:'<p>观察纸面</p>'},
+    {...bundle,procedureHtml:'',resultsHtml:'',materialsRows:[['纸样','','','','','']]}]) {
+    const before=structuredClone(source);
+    await assert.rejects(ai.structureDetailed(source),expected);
+    assert.deepEqual(source,before);
+  }
+  emptyFrom=2;
+  const long={...bundle,procedureHtml:'<p>'+'虚构纸样折痕'.repeat(6000)+'</p>'};
+  const before=structuredClone(long);
+  await assert.rejects(ai.structureDetailed(long),e=>e instanceof AiError && e.message===expected.message);
+  assert.deepEqual(long,before);
+});
+
+test('structure can reclassify all measured prose into one section',async t=>{
+  const {ai}=await fixture(t,()=>({materials:[],results:['测得虚构纸样折痕 5 mm']}));
+  const result=await ai.structureDetailed({...bundle,procedureHtml:'<p>测得虚构纸样折痕 5 mm</p>',resultsHtml:'',media:[]});
+  assert.equal(result.bundle.procedureHtml,'');
+  assert.match(result.bundle.resultsHtml,/5 mm/);
+  assert.deepEqual(result.warnings,[]);
+});
+
+test('diagnostic shortcut cannot edit; short follow-up applies only to the last user-mentioned block',async t=>{
+  const question='请检查步骤与结果的归类，并说明哪些区块需要移动。 @P2';
+  const {ai,requests}=await fixture(t,()=>({reply:'建议将折痕观察移至结果。',patches:[
+    {op:'move_block',id:'P2',toSection:'results'},{op:'delete_block',id:'P1'}]}));
+  const review=await ai.chatRevise(bundle,{message:question});
+  assert.strictEqual(review.bundle,bundle);
+  assert.equal(review.appliedCount,0);
+  const history=[{role:'user',content:'请核对 @P1'},{role:'assistant',content:'已核对。'},
+    {role:'user',content:question},{role:'assistant',content:'建议移动 @P2，保留 @P1。'}];
+  for (const message of ['应用修改','按刚才说的改']) {
+    const applied=await ai.chatRevise(bundle,{message,history});
+    assert.deepEqual(requests.at(-1).input.targetBlockIds,['P2']);
+    assert.equal(applied.appliedCount,1);
+    assert.equal(applied.blocks.procedureBlocks[0].id,'P1');
+    assert.equal(applied.blocks.resultsBlocks.at(-1).id,'P2');
+  }
+  const explicit=await ai.chatRevise(bundle,{message:'检查归类，然后将 @P2 挪到结果。'});
+  assert.equal(explicit.appliedCount,1);
+  const obsolete=[{role:'user',content:'请核对 @P99'}];
+  await assert.rejects(ai.chatRevise(bundle,{message:'采纳建议',history:obsolete}),/区块不存在/);
+});
+
+test('editing a selected paragraph keeps an untouched three-line table hyperlink byte for byte',async t=>{
+  const table='<table><tbody><tr class="firstRow"><td>虚构纸样</td></tr><tr><td><a href="#paper">纸样索引</a></td></tr></tbody></table>';
+  const {ai}=await fixture(t,()=>({reply:'已修改排列说明。',patches:[{op:'replace_block',id:'P1',block:'纸样按行排列'}]}));
+  const source={...bundle,procedureHtml:'<p>纸样排列</p>'+table};
+  const result=await ai.chatRevise(source,{message:'修改 @P1'});
+  assert.equal(result.appliedCount,1);
+  assert.ok(result.bundle.procedureHtml.endsWith(table));
+  assert.match(result.bundle.procedureHtml,/纸样按行排列/);
 });

@@ -120,6 +120,7 @@ export async function startGuiServer({
   const secret = randomBytes(32).toString('hex');
   const expected = Buffer.from(secret);
   let origin, directory, current, selection, pending, testedConnection, aiController, busy = false;
+  let aiFinished;
   let template = null, customRules, rulesLoaded;
   const overridePath = localAppData && path.join(localAppData, 'InELNAssistant', 'agent-override.md');
   const defaultRules = await readFile(defaultRulesFile, 'utf8');
@@ -161,7 +162,8 @@ export async function startGuiServer({
   function state(blocks) {
     if (!current) return {current:false, template};
     blocks ??= previewBlocks(current.bundle);
-    return {current:true, name:current.name, bundle:current.bundle, blocks, canUndo:current.undo.length > 0,
+    return {current:true, name:current.name, revision:current.revision, sourceId:current.sourceId,
+      bundle:current.bundle, blocks, canUndo:current.undo.length > 0,
       history:current.history, template, attachments:[...attachments].map(([id, file]) => ({id,name:path.basename(file)}))};
   }
   function remember() {
@@ -169,13 +171,25 @@ export async function startGuiServer({
     if (current.undo.length > 30) current.undo.shift();
     selection = pending = null;
   }
-  function applyForm(input) {
-    if (!input) return;
+  function checkRevision(revision) {
+    if (revision !== undefined && revision !== current.revision) deny('预览内容已变更，请先核对最新预览后再操作。',409);
+  }
+  function setBundle(bundle) {
+    current.bundle = bundle;
+    current.revision++;
+  }
+  function editedBundle(input) {
+    if (!input) return current.bundle;
     const {title, keywords, rows} = edits(input);
     if (title === current.bundle.metadata.title && keywords === current.bundle.metadata.keywords &&
-        isDeepStrictEqual(rows,current.bundle.materialsRows)) return;
+        isDeepStrictEqual(rows,current.bundle.materialsRows)) return current.bundle;
+    return {...current.bundle, metadata:{...current.bundle.metadata,title,keywords}, materialsRows:rows};
+  }
+  function applyForm(input) {
+    const bundle = editedBundle(input);
+    if (bundle === current.bundle) return;
     remember();
-    current.bundle = {...current.bundle, metadata:{...current.bundle.metadata,title,keywords}, materialsRows:rows};
+    setBundle(bundle);
   }
   async function stage(name) {
     if (!directory) directory = await mkdtemp(path.join(workRoot, '.ineln-work-'));
@@ -187,7 +201,7 @@ export async function startGuiServer({
   async function replaceSource(bundle, filename, name) {
     const blocks = previewBlocks(bundle);
     const previous = [current?.filename, ...attachments.values()].filter(Boolean);
-    current = {bundle, filename, name, history:[], undo:[]};
+    current = {bundle, filename, name, sourceId:randomUUID(), revision:(current?.revision ?? 0) + 1, history:[], undo:[]};
     selection = pending = null;
     attachments.clear();
     for (const file of previous) {
@@ -267,15 +281,22 @@ export async function startGuiServer({
       testedConnection = shared;
       return { selectTarget: true, books: result.books, drafts };
     }
-    applyForm(body);
-    const bundle = current.bundle;
+    checkRevision(body.revision);
+    const bundle = editedBundle(body);
     const result = await publish({ ...shared, ...options, bundle, title: bundle.metadata.title, keywords: bundle.metadata.keywords,
       attachDocx: body.attachDocx === true, originalDocxPath: current.filename,
       attachSource: body.attachSource === true, originalSourcePath: current.filename,
+      allowDuplicateAttachmentNames: body.allowDuplicateAttachmentNames === true,
       extraAttachmentPaths: body.attachmentIds.map(id => attachments.get(id)), verify: true });
-    if (result.mfaRequired || !result.verified) deny('发布未取得完整回读。请在鹰谷核对目标草稿和附件后再操作。', 409);
+    // The publisher returns a challenge only before its first write.
+    if (result?.mfaRequired && shared.authSession) {
+      pending = {...job, challenge:result};
+      return publicChallenge(result);
+    }
+    if (!result?.verified) deny('发布未取得完整回读。请在鹰谷核对目标草稿和附件后再操作。', 409);
+    if (bundle !== current.bundle) { remember(); setBundle(bundle); }
     testedConnection = shared;
-    return { published: true, report: result };
+    return { published: true, revision:current.revision, report: result };
   }
   function moveBlock(body) {
     if (!['procedure','results'].includes(body.section) || !/^[PR][1-9]\d*$/.test(body.blockId)) deny('请选择有效的区块和目标章节。');
@@ -291,7 +312,7 @@ export async function startGuiServer({
     to.push(block);
     const result = blocksToBundle(doc,current.bundle);
     remember();
-    current.bundle = result.bundle;
+    setBundle(result.bundle);
     return {...state(),warnings:result.warnings};
   }
   async function streamAi(body, res, chat) {
@@ -309,6 +330,8 @@ export async function startGuiServer({
     applyForm(body.edits);
     selection = pending = null;
     aiController = controller;
+    const completion = Promise.withResolvers();
+    aiFinished = completion.promise;
     const disconnect = () => controller.abort();
     res.once('close', disconnect);
     res.writeHead(200, {'Content-Type':'application/x-ndjson; charset=utf-8'});
@@ -317,11 +340,14 @@ export async function startGuiServer({
     function commit(bundle) {
       if (!bundle || isDeepStrictEqual(bundle,current.bundle)) return;
       if (!recorded) { remember(); recorded = true; }
-      current.bundle = bundle;
+      setBundle(bundle);
     }
     async function send(event) {
       if (res.destroyed || res.writableEnded || signal.aborted) return;
-      if (!chat && !structure && event.type === 'batch_done') commit(event.bundle);
+      if (!chat && !structure && event.type === 'batch_done') {
+        commit(event.bundle);
+        event = {...event, revision:current.revision};
+      }
       if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', {signal});
     }
     let terminal;
@@ -343,9 +369,12 @@ export async function startGuiServer({
       }
     } catch (error) {
       terminal = signal.aborted ? {type:'cancelled'} :
-        {type:'error', message:error instanceof AiError ? error.message : '本地 AI 整理失败，已保留完成的批次。'};
+        {type:'error', message:error instanceof AiError ? error.message :
+          structure || chat ? '本地 AI 请求失败，已保留原稿。' : '本地 AI 整理失败，已保留完成的批次。'};
     } finally {
       aiController = null;
+      aiFinished = undefined;
+      completion.resolve();
       res.off('close', disconnect);
       if (!res.destroyed) res.end(JSON.stringify(terminal.type === 'done' ? terminal : {...terminal,...state()}) + '\n');
     }
@@ -385,19 +414,20 @@ export async function startGuiServer({
     }
     if (route === '/api/models') return { models: await aiFactory(body.ai).listModels() };
     if (!current && !['/api/auth/test','/api/mfa','/api/mfa/resend'].includes(route)) deny('请先导入实验记录。');
+    if (['/api/publish','/api/blocks/move','/api/bundle/undo','/api/organize-stream','/api/ai/chat-stream'].includes(route)) checkRevision(body.revision);
     if (route === '/api/organize-stream' || route === '/api/ai/chat-stream') return streamAi(body, res, route === '/api/ai/chat-stream');
     if (route === '/api/blocks/move') return moveBlock(body);
     if (route === '/api/bundle/undo') {
       applyForm(body.edits);
       const previous = current.undo.pop();
       if (!previous) deny('当前没有可撤销的修改。',409);
-      current.bundle = previous;
+      setBundle(previous);
       pending = selection = null;
       return state();
     }
     if (route === '/api/organize') {
       const bundle = await aiFactory(body.ai).organize(current.bundle);
-      if (!isDeepStrictEqual(current.bundle,bundle)) { remember(); current.bundle = bundle; }
+      if (!isDeepStrictEqual(current.bundle,bundle)) { remember(); setBundle(bundle); }
       selection = pending = null;
       return { bundle: current.bundle };
     }
@@ -474,6 +504,7 @@ export async function startGuiServer({
       if (!url.pathname.startsWith('/api/')) deny('请求路径无效。', 404);
       if (req.method === 'GET' && ['/api/agent-rules','/api/workbench'].includes(url.pathname)) {
         if (!sameToken(req.headers['x-local-token'], expected)) deny('本机令牌无效。',403);
+        if (url.pathname === '/api/workbench' && req.headers['x-wait-for-ai'] === '1') await aiFinished;
         return json(200,url.pathname === '/api/agent-rules' ? await rulesState() : state());
       }
       if (req.method !== 'POST') deny('请求方法无效。', 405);

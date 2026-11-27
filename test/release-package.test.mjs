@@ -17,9 +17,10 @@ const folder = '鹰谷实验记录助手-便携版';
 const launcher = '鹰谷实验记录助手.exe';
 const batch = '启动鹰谷实验记录助手.bat';
 const portableFiles = [...PORTABLE_SOURCES, 'runtime/node.exe', launcher, batch];
-const zipName = '鹰谷实验记录助手-v1.0.0-win-x64-便携版.zip';
+const releaseVersion = '1.0.1';
+const zipName = '鹰谷实验记录助手-v' + releaseVersion + '-win-x64-便携版.zip';
 const checksumName = zipName + '.sha256';
-const notesName = 'RELEASE_NOTES-v1.0.0.md';
+const notesName = 'RELEASE_NOTES-v' + releaseVersion + '.md';
 
 function inflated(zip, entry) {
   const bytes = zip.subarray(entry.dataOffset, entry.dataOffset + entry.compressedSize);
@@ -107,18 +108,19 @@ test('ZIP writer refuses misplaced entries, traversal and duplicate Windows name
 
 test('release command reads its package version and rejects incomplete, unknown and unsafe arguments', () => {
   const pkg = JSON.parse(readFileSync(path.join(projectRoot,'package.json'),'utf8'));
-  assert.equal(pkg.version,'1.0.0');
+  assert.equal(pkg.version,releaseVersion);
   assert.equal(pkg.scripts['release:pack'],'node scripts/package-release.mjs');
   assert.deepEqual(parseReleaseArgs([]),{version:pkg.version,outDir:path.join(projectRoot,'dist'),nodePath:process.execPath});
   const outDir = path.join(testDir,'拟发布目录');
   const nodePath = path.join(testDir,'fixture node.exe');
-  assert.deepEqual(parseReleaseArgs(['--node-path',nodePath,'--out-dir',outDir,'--version','1.0.0-rc.1']),
-    {version:'1.0.0-rc.1',outDir,nodePath});
+  const candidateVersion = releaseVersion + '-rc.1';
+  assert.deepEqual(parseReleaseArgs(['--node-path',nodePath,'--out-dir',outDir,'--version',candidateVersion]),
+    {version:candidateVersion,outDir,nodePath});
   for (const flag of ['--version','--out-dir','--node-path','--unknown']) assert.throws(()=>parseReleaseArgs([flag]));
   for (const version of ['', '../escape','..\\escape','1.0:stream','bad\nvalue','1.0 0']) {
     assert.throws(()=>parseReleaseArgs(['--version',version]));
   }
-  assert.throws(()=>parseReleaseArgs(['--node-path','--version','1.0.0']));
+  assert.throws(()=>parseReleaseArgs(['--node-path','--version',releaseVersion]));
 });
 
 function buildFixture(t) {
@@ -149,7 +151,7 @@ function buildFixture(t) {
     }
     for (const dir of [...dirs].sort((a,b)=>b.length-a.length)) if (existsSync(dir)) rmdirSync(dir);
   });
-  write(path.join(root,'package.json'),JSON.stringify({version:'1.0.0'}));
+  write(path.join(root,'package.json'),JSON.stringify({version:releaseVersion}));
   for (const name of [...PORTABLE_SOURCES,'launcher/'+batch,'launcher/InELNAssistantLauncher.cs']) {
     write(path.join(root,name),'虚构发布夹具 '+name+'\n');
   }
@@ -157,7 +159,7 @@ function buildFixture(t) {
   write(compiler,'fixture compiler');
   const exeBytes = Buffer.from([77,90,0,17,255]);
   const fixture = {root,outDir,portableDir,tmpDir,zipPath,checksumPath,notesPath,write,calls,exeBytes};
-  fixture.run = () => packageRelease({outDir,nodePath,version:'1.0.0'},{
+  fixture.run = () => packageRelease({outDir,nodePath,version:releaseVersion},{
     projectRoot:root,compiler,
     execFileSync(file,args,opts) {
       assert.equal(opts.env.TEMP,tmpDir);

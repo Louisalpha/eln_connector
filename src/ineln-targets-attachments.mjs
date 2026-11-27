@@ -151,7 +151,7 @@ export async function prepareAttachments(options) {
   return [...files.values()];
 }
 
-export async function uploadAttachment(client, relayId, file, {pollDelayMs=500, maxPolls=60} = {}) {
+export async function uploadAttachment(client, relayId, file, {pollDelayMs=500, maxPolls=60, boundFileIds} = {}) {
   const {fileName, fileSize, lastModified, mimeType} = file;
   const chunks = Math.max(1, Math.ceil(fileSize / chunkSize));
   const fileFlag = createHash('md5').update(lastModified + ' ' + fileName + ' ' + fileSize).digest('hex');
@@ -167,6 +167,7 @@ export async function uploadAttachment(client, relayId, file, {pollDelayMs=500, 
     const {data} = await client.requestDraftRoute('upload/create-log', {body:payload});
     const log = data?.[fileFlag];
     const fileId = recordId(log?.fileInfo?.id);
+    if (boundFileIds?.has(fileId)) throw new Error('Upload did not allocate a new attachment ID. Check the draft attachments.');
     const parts = log?.notUploaded;
     if (!Array.isArray(parts) || log?.status == null || Number(log.status) < 0 || (log.fileInfo.file_name && log.fileInfo.file_name !== fileName))
       throw new Error('附件上传记录无效。');

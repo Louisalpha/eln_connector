@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { Readable, Writable } from 'node:stream';
@@ -10,8 +11,8 @@ import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { renderTable, renderPreviewPage } from '../src/table-renderer.mjs';
 import { sanitizeHarObject } from '../src/har-schema-sanitizer.mjs';
-import { colloquialDocx, nonstandardDocx, syntheticDocx } from './fixtures/make-docx.mjs';
-import { compileDocxBuffer } from '../src/docx-record-compiler.mjs';
+import { colloquialDocx, mixedMetadataDocx, nonstandardDocx, syntheticDocx } from './fixtures/make-docx.mjs';
+import { compileDocxBuffer, compileDocxFile } from '../src/docx-record-compiler.mjs';
 import { assertDraftOnlyEndpoint, createInElnClient, decodeTempData, encodeTempData, parseExperimentViewResponse } from '../src/ineln-protocol.mjs';
 import { runServer } from '../src/ineln-mcp-server.mjs';
 import { components, dummyValue, expId, fieldNames, imagePath, startMock } from './fixtures/ineln-mock.mjs';
@@ -19,6 +20,40 @@ import { publishDocxHeadless } from '../src/ineln-headless-publisher.mjs';
 
 const blackRule = '1.5pt solid #000000';
 const headerRule = '0.75pt solid #000000';
+
+test('DOCX mixed metadata rows keep observation cells and pictures embedded in consumed rows', () => {
+  const b = compileDocxBuffer(mixedMetadataDocx(), {localMediaReferences:true});
+  assert.equal(b.metadata.title,'Fictional paper folds');
+  assert.equal(b.metadata.researcher,'Paper operator');
+  assert.equal(b.metadata.keywords,'paper');
+  assert.match(b.procedureHtml,/Mark[\s\S]*Observation[\s\S]*Paper strip[\s\S]*37 mm fold/);
+  assert.doesNotMatch(b.procedureHtml,/Fictional paper folds|Paper operator/);
+  assert.equal(b.procedureHtml.match(/<img /g)?.length,1);
+});
+
+test('disk DOCX bundle reuses one media descriptor for identical bytes without losing either placement', async t => {
+  const dir = await mkdtemp(fileURLToPath(new URL('.test-duplicate-media-',import.meta.url)));
+  const input = path.join(dir,'mock-paper.docx');
+  const mediaDir = path.join(dir,'media');
+  t.after(async () => {
+    for (const file of await readdir(mediaDir).catch(error => { if (error.code !== 'ENOENT') throw error; return []; })) {
+      await unlink(path.join(mediaDir,file));
+    }
+    for (const file of [input,path.join(dir,'bundle.json'),path.join(dir,'preview.html')]) {
+      await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+    await rmdir(mediaDir).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(dir);
+  });
+  await writeFile(input,nonstandardDocx());
+  const {mediaCount,bundlePath} = await compileDocxFile(input,dir);
+  const b = JSON.parse(await readFile(bundlePath,'utf8'));
+  assert.equal(mediaCount,1);
+  assert.equal(b.media.length,1);
+  assert.deepEqual(await readdir(mediaDir),[b.media[0].fileName]);
+  const images = [...(b.procedureHtml+b.resultsHtml).matchAll(/<img src="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(images,[b.media[0].mediaPath,b.media[0].mediaPath]);
+});
 
 test('Word without stage or Results headings moves observed text and its picture together', () => {
   const doc = compileDocxBuffer(colloquialDocx(),{localMediaReferences:true});

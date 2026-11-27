@@ -46,6 +46,64 @@ const credentials = {account:'mock-gui-account', password:'mock-gui-password'};
 const edit = {title:'本机合成标题',keywords:'fixture',rows:[['A','B','C','D','E','F']],
   target:{type:'number',value:'N260769-002'},attachmentIds:[],attachDocx:false};
 
+test('stale move, undo and publish are rejected before any form edit or login across same-name imports', async t => {
+  let logins = 0, writes = 0;
+  const {api,ok,origin,headers} = await gui(t, {
+    sessionFactory() { logins++; return {login:async()=>({authenticated:true})}; },
+    publish:async () => { writes++; return {verified:true}; },
+  });
+  const first = await ok('import-text',{text:'折叠虚构红纸片。',fileName:'纸片.txt'});
+  const second = await ok('import-text',{text:'折叠虚构蓝纸片。',fileName:'纸片.txt'});
+  assert.ok(Number.isInteger(first.revision) && second.revision > first.revision);
+  assert.notEqual(second.sourceId,first.sourceId);
+  const blockId = second.blocks.procedureBlocks[0].id;
+  for (const [route, body] of [['blocks/move',{blockId,section:'results',edits:edit}],
+      ['bundle/undo',{edits:edit}], ['publish',{...edit,credentials}]]) {
+    const response = await api(route,{...body,revision:first.revision});
+    assert.equal(response.status,409);
+    assert.deepEqual(await response.json(),{error:'预览内容已变更，请先核对最新预览后再操作。'});
+  }
+  assert.equal(logins+writes,0);
+  const current = await (await fetch(origin+'/api/workbench',{headers})).json();
+  assert.deepEqual(current.bundle,second.bundle);
+  assert.equal(current.revision,second.revision);
+  const moved = await ok('blocks/move',{blockId,section:'results',revision:current.revision});
+  assert.ok(moved.revision > current.revision);
+  const undone = await ok('bundle/undo',{revision:moved.revision});
+  assert.ok(undone.revision > moved.revision);
+  assert.deepEqual(undone.bundle,second.bundle);
+});
+
+test('a publish-time pre-write MFA challenge resumes the original session, source and duplicate policy', async t => {
+  let sessions = 0, attempts = 0, writes = 0;
+  const session = {async login(answer) {
+    if (answer) assert.deepEqual(answer,{mfaCodeInfo:{attempt:'virtual',code:'1234'}});
+    return {authenticated:true};
+  }};
+  const {ok,api} = await gui(t,{
+    sessionFactory() { sessions++; return session; },
+    async publish(options) {
+      assert.equal(options.authSession,session);
+      assert.equal(options.allowDuplicateAttachmentNames,true);
+      assert.equal(options.attachSource,true);
+      assert.equal(options.title,edit.title);
+      assert.equal(await readFile(options.originalSourcePath,'utf8'),'核对虚构纸片折线。');
+      if (++attempts === 1) return {mfaRequired:true,email:'f***@example.invalid',codeInfo:{attempt:'virtual'},isVerifyCodeSend:true};
+      writes++;
+      return {verified:true};
+    },
+  });
+  const {revision} = await ok('import-text',{text:'核对虚构纸片折线。'});
+  const challenge = await ok('publish',{...edit,revision,credentials,attachSource:true,allowDuplicateAttachmentNames:true});
+  assert.deepEqual(challenge,{mfaRequired:true,email:'f***@example.invalid',isVerifyCodeSend:true});
+  assert.equal(writes,0);
+  const done = await ok('mfa',{code:'1234'});
+  assert.equal(done.published,true);
+  assert.ok(done.revision > revision);
+  assert.deepEqual([attempts,sessions,writes],[2,1,1]);
+  assert.equal((await api('mfa',{code:'1234'})).status,400);
+});
+
 test('removing a staged attachment forgets its ID across refreshes and only unlinks that file', async t => {
   const {origin, api, ok, headers, workRoot} = await gui(t);
   await ok('import-text',{text:'折叠虚构纸片。'});
@@ -297,6 +355,50 @@ async function* ndjson(response) {
   }
   assert.equal(fragment, '');
 }
+
+test('an empty model structure leaves the source visible; checking it is read-only and applying a suggestion updates only the cited block', async t => {
+  let target;
+  const model = http.createServer(async (req,res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const input = JSON.parse(JSON.parse(Buffer.concat(chunks)).messages.at(-1).content);
+    const answer = input.items ? {procedureBlocks:[],resultsBlocks:[],materials:[],explanation:'模拟模型漏掉正文'} :
+      {reply:'建议将原纸片对齐再折叠。',patches:[{op:'replace_block',id:target,block:'将虚构纸片对齐并折叠。'},
+        {op:'replace_section',section:'results',blocks:[]}]};
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}));
+  });
+  model.listen(0,'127.0.0.1');
+  await once(model,'listening');
+  t.after(()=>new Promise(resolve=>model.close(resolve)));
+  const {ok,api,origin,headers} = await gui(t);
+  const ai = {baseUrl:'http://127.0.0.1:'+model.address().port,model:'虚构折纸模型'};
+  const state = await ok('import-text',{text:'折叠虚构纸片。\n观察到虚构纸片有折痕。'});
+  target = state.blocks.procedureBlocks.find(block=>block.text === '折叠虚构纸片。').id;
+  assert.match(state.bundle.resultsHtml,/折痕/);
+  const terminal = async (route,body) => {
+    let final;
+    for await (const event of ndjson(await api(route,{ai,...body}))) final = event;
+    return final;
+  };
+  const empty = await terminal('organize-stream',{mode:'structure',revision:state.revision});
+  assert.equal(empty.type,'error');
+  assert.match(empty.message,/未返回有效的步骤或结果正文/);
+  assert.deepEqual(empty.bundle,state.bundle);
+  assert.equal(empty.revision,state.revision);
+  const check = await terminal('ai/chat-stream',{message:'请检查步骤与结果的归类，并说明哪些区块需要移动。 @'+target});
+  assert.equal(check.type,'done'); assert.equal(check.appliedCount,0);
+  assert.deepEqual(check.bundle,state.bundle);
+  const reload = await (await fetch(origin+'/api/workbench',{headers})).json();
+  assert.equal(reload.revision,state.revision);
+  assert.deepEqual(reload.bundle,state.bundle);
+  const applied = await terminal('ai/chat-stream',{message:'应用修改',revision:reload.revision});
+  assert.equal(applied.type,'done',applied.message);
+  assert.equal(applied.appliedCount,1);
+  assert.ok(applied.revision > reload.revision);
+  assert.match(applied.bundle.procedureHtml,/对齐并折叠/);
+  assert.deepEqual(applied.blocks.resultsBlocks,state.blocks.resultsBlocks);
+});
 
 test('agent rules use token-bound GET and an explicit per-user override, with independent in-memory changes', async t => {
   const localAppData = await mkdtemp(path.join(testDirectory,'.test-rules-'));

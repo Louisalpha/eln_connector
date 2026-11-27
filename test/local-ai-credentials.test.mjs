@@ -350,3 +350,22 @@ test('a long paragraph cannot merge separate numbers across its two batch bounda
   assert.match(result.changes[0].reason,/拼接/);
   assert.equal(result.bundle.procedureHtml,'<p>'+original.replace('张','件')+'</p>');
 });
+
+test('polish preserves adjacent measurement units and pH/OD labels while accepting spacing and prose edits',async t=>{
+  const edits=new Map([['纸宽 5 mm','纸宽 5 cm'],['读数 pH 7','读数 7'],['读数 OD600 0.4','读数 600 0.4'],
+    ['色标 5 μm','色标 5 nm'],['用量 2 mL','用量为 2mL'],['折叠虚构纸样','将虚构纸样折叠']]);
+  const port=await listen(t,async(req,res)=>{
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const items=JSON.parse(JSON.parse(Buffer.concat(chunks)).messages[1].content);
+    const texts=items.map(({text})=>edits.get(text));
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({texts})}}]}));
+  });
+  const ai=createLocalAiAssistant({baseUrl:'http://127.0.0.1:'+port,model:'fixture'});
+  const input={procedureHtml:[...edits.keys()].map(s=>'<p>'+s+'</p>').join('')};
+  const result=await ai.organizeDetailed(input);
+  assert.deepEqual(result.changes.map(c=>c.status),['kept_original','kept_original','kept_original','kept_original','updated','updated']);
+  assert.match(result.bundle.procedureHtml,/<p>纸宽 5 mm<\/p>/);
+  assert.match(result.bundle.procedureHtml,/<p>用量为 2mL<\/p>/);
+  assert.match(result.changes[0].reason,/单位/);
+});

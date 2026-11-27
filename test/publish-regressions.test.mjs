@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { publishDocxHeadless } from '../src/ineln-headless-publisher.mjs';
 import { runServer } from '../src/ineln-mcp-server.mjs';
-import { expId, makeMock } from './fixtures/ineln-mock.mjs';
+import { components, expId, makeMock } from './fixtures/ineln-mock.mjs';
 
 const testDirectory = fileURLToPath(new URL('.', import.meta.url));
 const bundlePath = path.join(testDirectory, 'fictional-paper-lantern', 'bundle.json');
@@ -139,6 +139,33 @@ test('verification rejects a project ID changed after save', async (t) => {
   }));
   assert.equal(changedReadback, true);
   assert.equal(String(mock.state.draft.base_data.project_id), hiddenFields.project_id);
+});
+
+test('editor verification rejects a heading silently flattened into body text', async t => {
+  useMemoryBundle(t,{...bundle,procedureHtml:'<h3>Fold.</h3><p>Hold.</p>'});
+  const mock = makeMock({existing:true});
+  await assert.rejects(publish(mock,(request, body) => {
+    if (request.method !== 'GET' || !body.data?.includes?.('<h3>')) return false;
+    body.data = body.data.replace('<h3>Fold.</h3>', '<p>Fold.</p>');
+    return true;
+  }), /editor/);
+});
+
+test('saving from a wire view retains the existing editors’ link lists', async t => {
+  useMemoryBundle(t,bundle);
+  const mock = makeMock({existing:true,filePresent:false});
+  const links = [{url:'/fictional/folds', label:'Paper fold'}];
+  const result = await publish(mock, undefined, { fetchImpl: async (url,init) => {
+    const req = new Request(url, init);
+    if (!mock.state.draft && new URL(url).searchParams.get('r') === 'experiment/view-exp') {
+      return Response.json({status:1,data:{edit:1,base_data:{experiment_id:expId,title:'Paper',keywords:''},
+        module_data:components.map(m => ({info:{real_id:String(m.relay),name:m.title,component_id:m.id},
+          data:m.type === 'editor_data' ? {html:'',links} : {}}))}});
+    }
+    return mock.handle(req);
+  }});
+  assert.equal(result.verified,true);
+  for (const editor of mock.state.draft.module_data.filter(m => m.data.html)) assert.deepEqual(editor.data.links,links);
 });
 
 for (const [label, replacement, sameTarget] of [

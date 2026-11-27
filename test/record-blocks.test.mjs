@@ -47,6 +47,22 @@ test('images in a table with a data URI retain their original slot and stable pa
   assert.deepEqual(result.warnings,[]);
   assert.deepEqual(bundleToBlocks(result.bundle),result.blocks);
 });
+test('unchanged standard table retains cell links but never retains inline or unlisted image bytes',()=>{
+  const table=src=>'<table><tr class="firstRow"><td>图片</td></tr><tr><td><a href="#fold">纸样</a><img src="'+src+'"></td></tr></table>';
+  const media=[{mediaPath:'media/fold.png',mimeType:'image/png',base64:'QUJD'}];
+  for (const [src,mapped] of [['data:image/png;base64,QUJD',true],['data:image/png;base64,REVG',false]]) {
+    const sample={...base,media,procedureHtml:'<p>虚构观察</p>'+table(src)};
+    const doc=bundleToBlocks(sample);
+    doc.procedureBlocks[0].text+='完成';
+    const {bundle}=blocksToBundle(doc,sample);
+    assert.doesNotMatch(bundle.procedureHtml,/data:image/);
+    if (mapped) assert.ok(bundle.procedureHtml.endsWith(table('media/fold.png')));
+    else {
+      assert.doesNotMatch(bundle.procedureHtml,/<img\b/);
+      assert.match(bundle.resultsHtml,/media\/fold\.png/);
+    }
+  }
+});
 test('template summary contains structural conventions only and respects the 4500 character budget',()=>{
   const template='# 虚构旧样品QX77的验证结果\n| 组分 | 体积 |\n|---|---|\n| 虚构批次ZZ999 | 125.00 mL |\n虚构旧结论';
   const summary=extractTemplateSummary(template.repeat(180),'旧模板QQ9393.md');

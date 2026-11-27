@@ -67,7 +67,8 @@ function readSection(html, tree, imagesByNode, raw, section) {
       return;
     }
     if (node.tag === 'table') {
-      const rows = htmlElements(node, n => n.tag === 'tr').map(tr => tr.children.filter(n => n.tag === 'td' || n.tag === 'th'));
+      const tableRows = htmlElements(node, n => n.tag === 'tr');
+      const rows = tableRows.map(tr => tr.children.filter(n => n.tag === 'td' || n.tag === 'th'));
       if (!rows[0]?.length) return;
       const cellFigures = [];
       rows.forEach((cells, row) => cells.forEach((cell, column) => {
@@ -77,8 +78,21 @@ function readSection(html, tree, imagesByNode, raw, section) {
         }
       }));
       const [columns, ...body] = rows.map(cells => cells.map(htmlText));
-      blocks.push({kind:'table',caption:htmlElements(node,n=>n.tag==='caption').map(htmlText).join(' '),columns,rows:body,
-        ...(cellFigures.length ? {cellFigures} : {})});
+      const block = {kind:'table',caption:htmlElements(node,n=>n.tag==='caption').map(htmlText).join(' '),columns,rows:body,
+        ...(cellFigures.length ? {cellFigures} : {})};
+      blocks.push(block);
+      if (raw && (tableRows[0].attrs.class ?? '').split(/\s+/).includes('firstRow') &&
+          images.every(img=>img.attrRanges.src && imagesByNode.has(img))) {
+        // Preserve links in untouched cells. Inline image bytes still become manifest references.
+        let start = node.start;
+        const parts = [];
+        for (const img of images) {
+          if (img.attrs.src === imagesByNode.get(img)) continue;
+          parts.push(html.slice(start,img.attrRanges.src.start),escape(imagesByNode.get(img)));
+          start = img.attrRanges.src.end;
+        }
+        raw.set(block, parts.join('') + html.slice(start,node.end));
+      }
       return;
     }
     if (/^h[1-6]$|^(p|li|blockquote|span)$/.test(node.tag) && !images.length) {

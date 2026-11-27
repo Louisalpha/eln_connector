@@ -54,6 +54,13 @@ class Element {
   insertRow() { const tr = new Element('tr'); this.append(tr); return tr; }
   insertCell() { const td = new Element('td'); this.append(td); return td; }
   get rows() { return this.children; }
+  set srcdoc(html) {
+    if (this.tag === 'iframe') {
+      for (let el = this; el; el = el.parent) assert.equal(el.hidden, false, 'preview rendered inside a hidden section');
+    }
+    this.frameHtml = html;
+  }
+  get srcdoc() { return this.frameHtml; }
   get text() { return this.textContent + this.children.map(el => el.text).join(' '); }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -92,7 +99,7 @@ function workspace(mockFetch, state = {current:false}) {
     const body = options.headers['Content-Type'] ? JSON.parse(options.body) : undefined;
     calls.push({url, body, method:options.method});
     if (url === '/api/credentials/status') return Response.json({saved:false});
-    if (url === '/api/workbench') return Response.json(state);
+    if (url === '/api/workbench') return typeof state === 'function' ? state(options) : Response.json(state);
     return mockFetch(url, body, options);
   };
   runInNewContext(script, {document, fetch, URL, location:{href:'http://127.0.0.1/?token=synthetic-local-token'},
@@ -219,12 +226,13 @@ test('text input drives structured preview, cited scope-limited chat, block move
   const {get, calls} = workspace(async (url, body) => {
     if (url === '/api/import-text') {
       assert.equal(body.text, '折叠纸卡。末端齐平。');
-      return Response.json({name:'虚构流水账.txt',bundle:paperBundle,blocks:paperBlocks});
+      return Response.json({name:'虚构流水账.txt',revision:1,bundle:paperBundle,blocks:paperBlocks});
     }
     if (url === '/api/organize-stream') {
       assert.equal(body.mode, 'structure');
       assert.equal(body.supplementalNotes, '以最后一句观察为准。');
-      return answerStream({bundle:paperBundle,blocks:paperBlocks,explanation,history,canUndo:true});
+      assert.equal(body.revision,1);
+      return answerStream({revision:2,bundle:paperBundle,blocks:paperBlocks,explanation,history,canUndo:true});
     }
     if (url === '/api/ai/chat-stream') {
       assert.deepEqual(body.targetBlockIds, ['P1']); assert.equal(body.scope,'procedure');
@@ -233,10 +241,13 @@ test('text input drives structured preview, cited scope-limited chat, block move
         reply:'已核对。',appliedCount:0,canUndo:true,history:[...history,{role:'user',content:body.message},{role:'assistant',content:'已核对。'}]});
     }
     if (url === '/api/blocks/move') {
-      assert.equal(body.section,'results'); assert.equal(body.blockId,'P1'); assert.equal(body.edits.title,'纸卡人工标题');
-      return Response.json({bundle:{...paperBundle,procedureHtml:'',resultsHtml:'<p>折叠纸卡。末端齐平。</p>'},blocks:moved,canUndo:true});
+      assert.equal(body.revision,2); assert.equal(body.section,'results'); assert.equal(body.blockId,'P1'); assert.equal(body.edits.title,'纸卡人工标题');
+      return Response.json({revision:3,bundle:{...paperBundle,procedureHtml:'',resultsHtml:'<p>折叠纸卡。末端齐平。</p>'},blocks:moved,canUndo:true});
     }
-    if (url === '/api/bundle/undo') return Response.json({bundle:paperBundle,blocks:paperBlocks,canUndo:false});
+    if (url === '/api/bundle/undo') {
+      assert.equal(body.revision,3);
+      return Response.json({revision:4,bundle:paperBundle,blocks:paperBlocks,canUndo:false});
+    }
     assert.fail('unexpected API call ' + url);
   });
   get('rawNotes').value = '折叠纸卡。末端齐平。';
@@ -258,6 +269,7 @@ test('text input drives structured preview, cited scope-limited chat, block move
   assert.equal(get('chatInput').value,'');
   get('findBlock').input(''); await get('blockList').querySelector('button').onclick();
   assert.match(get('resultsCount').textContent,/2 个/); assert.match(get('procedureCount').textContent,/0 个/);
+  assert.match(get('document').srcdoc,/（本栏暂无内容）/);
   assert.equal(get('undo').disabled,false);
   await get('undo').onclick();
   assert.match(get('procedureCount').textContent,/1 个/); assert.equal(get('undo').disabled,true);
@@ -298,4 +310,115 @@ test('rules and template are editable, and refreshing restores in-session chat a
   get('templateFile').files = [{name:template.name,lastModified:1}]; await get('templateFile').onchange();
   assert.equal(get('clearTemplate').hidden,false); assert.match(get('templateStatus').textContent,/虚构模板/);
   assert.equal(calls.find(call => call.url === '/api/workbench').method,'GET');
+});
+
+test('re-entering the visible preview repaints both frames and keeps the manual title', async () => {
+  const {get,document} = workspace(async () => assert.fail(), {
+    current:true,revision:1,name:'纸卡.md',bundle:paperBundle,blocks:paperBlocks
+  });
+  await until(() => get('document').srcdoc);
+  get('title').input('人工标题');
+  document.querySelector('[data-step="1"]').onclick();
+  // Simulate the lost frame buffers reported in the desktop app.
+  get('document').frameHtml = get('resultsDocument').frameHtml = '';
+  document.querySelector('[data-step="2"]').onclick();
+  assert.match(get('document').srcdoc,/折叠纸卡/);
+  assert.match(get('resultsDocument').srcdoc,/末端齐平/);
+  assert.equal(get('title').value,'人工标题');
+});
+
+test('lost NDJSON terminal keeps publishing locked until the authoritative document has been painted', async () => {
+  const original = {current:true,name:'纸卡.txt',sourceId:'paper-card',revision:21,bundle:paperBundle,blocks:paperBlocks};
+  const updated = {...original, revision:22, bundle:{...paperBundle,resultsHtml:'<p>已保存的观察。</p>'}};
+  const loading = Promise.withResolvers();
+  let reads = 0;
+  const {get,document} = workspace(async (url, body) => {
+    assert.equal(url,'/api/organize-stream');
+    assert.equal(body.revision,21);
+    return new Response('{"type":"activity","phase":"writing"}\n');
+  }, options => {
+    if (++reads === 1) return Response.json(original);
+    assert.equal(options.headers['X-Wait-For-AI'],'1');
+    return loading.promise;
+  });
+  await until(() => get('document').srcdoc);
+  get('aiBase').value = 'http://fictional.local/v1';
+  const task = get('retryAi').onclick();
+  await until(() => reads === 2);
+  assert.equal(get('publish').disabled,true);
+  assert.ok(document.querySelectorAll('[data-step]').every(el => el.disabled));
+  loading.resolve(Response.json(updated));
+  await task;
+  assert.equal(get('publish').disabled,false);
+  assert.match(get('message').textContent,/连接已中断/);
+  assert.match(get('resultsDocument').srcdoc,/已保存的观察/);
+});
+
+test('failed stream resync keeps upload disabled even when a form input invalidates the report', async () => {
+  let reads = 0;
+  const {get} = workspace(async () => new Response(''),() => {
+    if (++reads === 1) return Response.json({current:true,name:'纸卡.txt',revision:11,bundle:paperBundle,blocks:paperBlocks});
+    throw new Error('fixture connection closed');
+  });
+  await until(() => get('document').srcdoc);
+  get('aiBase').value = 'http://fictional.local/v1';
+  await get('retryAi').onclick();
+  get('title').input('保留人工标题');
+  assert.equal(get('publish').disabled,true);
+  assert.match(get('message').textContent,/最新预览同步失败/);
+});
+
+test('cancelled full structure reports retention of the original draft', async () => {
+  const state = {current:true,name:'纸卡.md',revision:5,bundle:paperBundle,blocks:paperBlocks};
+  let stream;
+  const {get} = workspace(async (url, body) => {
+    if (url === '/api/organize-stream') {
+      assert.equal(body.mode,'structure');
+      return new Response(new ReadableStream({start(controller) { stream = controller; }}));
+    }
+    if (url === '/api/organize/cancel') {
+      stream.enqueue(new TextEncoder().encode(JSON.stringify({type:'cancelled',...state})+'\n'));
+      stream.close();
+      return Response.json({cancelled:true});
+    }
+    assert.fail(url);
+  },state);
+  await until(() => get('document').srcdoc);
+  get('aiBase').value = 'http://fictional.local/v1';
+  const task = get('retryAi').onclick();
+  await until(() => stream && !get('stopAi').disabled);
+  assert.match(get('stopAi').textContent,/保留整理前原稿/);
+  await get('stopAi').onclick();
+  await task;
+  assert.equal(get('message').textContent,'已停止整理，已保留整理前原稿。');
+  assert.match(get('document').srcdoc,/折叠纸卡/);
+});
+
+test('publish forwards snapshot revision and duplicate opt-in, and distinguishes three receipt reports', async () => {
+  const receipts = [
+    [{saved:true,receiptConfirmed:true},'已确认'],
+    [{saved:true,receiptConfirmed:false,receiptRecovered:true},'会话重连后已通过完整回读确认'],
+    [{saved:null,receiptConfirmed:false},'服务端未返回标准回执，已通过完整回读确认内容一致']
+  ];
+  let publishes = 0;
+  const metrics = {tables:0,images:0,mergedCells:0,thickBorders:0,thinBorders:0,fontSpans:0};
+  const {get} = workspace(async (url,body) => {
+    assert.equal(url,'/api/publish'); assert.equal(body.revision,14+publishes);
+    assert.equal(body.allowDuplicateAttachmentNames,publishes === 1);
+    return Response.json({published:true,revision:15+publishes,report:{...receipts[publishes++][0],
+      modulesAdded:0,imagesUploaded:0,attachmentsSkipped:body.allowDuplicateAttachmentNames ? [] : ['纸卡.txt'],
+      attachmentsUploaded:body.allowDuplicateAttachmentNames ? 1 : 0,
+      readback:{materialRows:1,tables:0,images:0,attachments:1,editors:{procedure:metrics,results:metrics}}}});
+  },{current:true,name:'纸卡.txt',revision:14,bundle:paperBundle,blocks:paperBlocks});
+  await until(() => get('document').srcdoc);
+  get('targetLabel').hidden = true;
+  get('targetType').value = 'number';
+  get('expNum').value = 'N999001-001';
+  for (const [i,[,label]] of receipts.entries()) {
+    get('allowDuplicateAttachments').checked = i === 1;
+    get('expNum').input('N999001-001');
+    await get('publish').onclick();
+    assert.ok(get('report').text.includes(label),get('message').textContent);
+    assert.equal(get('report').text.includes('已跳过同名文件：纸卡.txt'),i !== 1);
+  }
 });

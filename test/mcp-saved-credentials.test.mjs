@@ -6,6 +6,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCredentialStore } from '../src/credential-store.mjs';
 import { runServer } from '../src/ineln-mcp-server.mjs';
+import { createAuthSession } from '../src/ineln-auth.mjs';
+import { encodeTempData } from '../src/ineln-protocol.mjs';
 
 const testDir = fileURLToPath(new URL('.', import.meta.url));
 const account = {account:'fictional-account', password:'paper-secret', mfaKey:'old-mfa-secret'};
@@ -139,4 +141,68 @@ test('MCP binds stored and implicit credentials to trusted origins before readin
     }
   }
   assert.equal(opened, 0);
+});
+
+test('MCP draft save checks explicit read-only flags on the source, including encoded wire data', async () => {
+  const payload = {base_data:{exp_id:'41'},module_data:[]};
+  let saves = 0;
+  for (const [index,flag] of [0,'0',false,'false'].entries()) {
+    const key = index % 2 ? 'edit' : 'editable';
+    for (const view of [
+      {status:1,[key]:flag,data:payload},
+      {status:1,data:{...payload,[key]:flag}},
+      {status:1,data:{...payload,base_data:{...payload.base_data,[key]:flag}}},
+      {status:1,data:{tempData:encodeTempData({...payload,[key]:flag})}},
+    ]) {
+      const response = await tool({exp_id:'41',payload}, {client:{
+        viewExperiment:async () => view, saveExperimentDraft:async () => { saves++; return {status:1}; },
+      }}, 'eln_save_draft');
+      assert.equal(response.result.isError,true);
+      assert.match(response.result.content[0].text,/read-only/);
+    }
+  }
+  assert.equal(saves,0);
+});
+
+test('MCP retries an incorrect email code in the same challenge session and sends the original challenge context', async t => {
+  setEnvironment(t,'INELN_AUTH_BASE','http://127.0.0.1:15631');
+  setEnvironment(t,'INELN_BASE_URL','http://127.0.0.1:15632');
+  const codes = [undefined,'1111','2222'];
+  const requests = codes.map((code,i) => JSON.stringify({jsonrpc:'2.0',id:i+1,method:'tools/call',
+    params:{name:'eln_list_targets',arguments:{credentials:account,...(code ? {mfa_code_info:{code}} : {})}}})+'\n');
+  let sessions = 0, pages = 0, lists = 0;
+  const attempts = [];
+  const fetchImpl = async (url,init) => {
+    const u = new URL(url);
+    if (u.pathname === '/site/login-account') { pages++; return new Response('login'); }
+    if (u.pathname === '/site/login') {
+      const code = init.body.get('mfaCodeInfo[code]');
+      attempts.push(code);
+      if (!code) return Response.json({status:0,data:{mfaVF:true,isVerifyCodeSend:true,codeInfo:{ticket:'paper-mail'}}});
+      assert.equal(init.body.get('mfaCodeInfo[ticket]'),'paper-mail');
+      if (code === '1111') return Response.json({status:0,data:{email_verify:false}});
+      return Response.json({status:1});
+    }
+    if (u.searchParams.get('r') === 'site/is-login') return Response.json({status:1});
+    return new Response('mock page',{headers:{'Set-Cookie':'integle_session=paper-session; Path=/'}});
+  };
+  const chunks = [];
+  await runServer({
+    input:Readable.from(requests), output:new Writable({write(chunk,_,done){ chunks.push(String(chunk)); done(); }}),
+    createAuthSession(opts) { sessions++; return createAuthSession({...opts,fetchImpl}); },
+    async listTargets({authSession}) {
+      const login = await authSession.login();
+      if (login.mfaRequired) return login;
+      lists++;
+      return {books:[]};
+    },
+  });
+  const replies = chunks.join('').trim().split('\n').map(line => JSON.parse(line).result);
+  assert.equal(JSON.parse(replies[0].content[0].text).mfaRequired,true);
+  assert.equal(replies[1].isError,true);
+  assert.match(replies[1].content[0].text,/验证码不正确/);
+  assert.deepEqual(JSON.parse(replies[2].content[0].text),{books:[]});
+  assert.deepEqual(attempts,[null,'1111','2222']);
+  assert.deepEqual([sessions,pages,lists],[1,1,1]);
+  for (const secret of [account.password,'1111','2222','paper-session']) assert.ok(!chunks.join('').includes(secret));
 });
