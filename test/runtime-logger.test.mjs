@@ -9,7 +9,7 @@ import { createRuntimeLogger, emitLog } from '../src/runtime-logger.mjs';
 import { startGuiServer } from '../src/local-gui-server.mjs';
 
 test('the ring evicts in order, tracks retained severity counts and emits a header-only warning report', () => {
-  const logger = createRuntimeLogger({maxEntries:3,appVersion:'1.0.1',nodeVersion:'v24.0.0',platform:'win32'});
+  const logger = createRuntimeLogger({maxEntries:3,appVersion:'1.0.2',nodeVersion:'v24.0.0',platform:'win32'});
   const empty = {total:0,warnCount:0,errorCount:0,dropped:0,oldestAt:null,newestAt:null};
   assert.deepEqual(logger.summary(),empty);
   logger.info('gui.start');
@@ -25,7 +25,7 @@ test('the ring evicts in order, tracks retained severity counts and emits a head
   all[2].meta.metrics.count = 90;
   assert.equal(logger.entries('warn')[1].meta.metrics.count,2);
   const text = logger.exportText();
-  for (const value of ['鹰谷实验记录助手','1.0.1','v24.0.0','win32','Scope: all','Total: 3','Dropped: 2']) assert.ok(text.includes(value));
+  for (const value of ['鹰谷实验记录助手','1.0.2','v24.0.0','win32','Scope: all','Total: 3','Dropped: 2']) assert.ok(text.includes(value));
   assert.match(text,/^\d{4}-\d{2}-\d{2}T[\d:.]+Z \[WARN\] \[publish\.retry\] [^\r\n]+ \{"metrics":\{"count":2\}\}$/m);
   assert.throws(() => logger.entries('errors'),/all.*warn/);
   assert.throws(() => logger.exportText(''),/all.*warn/);

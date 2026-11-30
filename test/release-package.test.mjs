@@ -17,7 +17,7 @@ const folder = '鹰谷实验记录助手-便携版';
 const launcher = '鹰谷实验记录助手.exe';
 const batch = '启动鹰谷实验记录助手.bat';
 const portableFiles = [...PORTABLE_SOURCES, 'runtime/node.exe', launcher, batch];
-const releaseVersion = '1.0.1';
+const releaseVersion = '1.0.2';
 const zipName = '鹰谷实验记录助手-v' + releaseVersion + '-win-x64-便携版.zip';
 const checksumName = zipName + '.sha256';
 const notesName = 'RELEASE_NOTES-v' + releaseVersion + '.md';
@@ -280,7 +280,7 @@ test('compiler failure cleans nested temp files and unlinks a directory junction
 
 test('sensitive files remain untouched and prevent updating an existing portable folder', t=>{
   const f = buildFixture(t);
-  for (const name of ['session.cookie','credentials.dpapi.json','虚构手稿.docx','旧稿.PDF','agent-override.md']) {
+  for (const name of ['session.cookie','credentials.dpapi.json','虚构手稿.docx','旧稿.PDF','agent-override.md','ai-allowlist.json']) {
     const sensitive = path.join(f.portableDir,name);
     f.write(sensitive,'虚构本机文件');
     assert.throws(f.run);

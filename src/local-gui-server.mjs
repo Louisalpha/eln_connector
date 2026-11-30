@@ -12,7 +12,7 @@ import { compileDocxBuffer } from './docx-record-compiler.mjs';
 import { compilePdfBuffer, compileTextBuffer } from './pdf-record-compiler.mjs';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
 import { createCredentialStore } from './credential-store.mjs';
-import { AiError, createLocalAiAssistant } from './local-ai-assistant.mjs';
+import { AiError, createLocalAiAssistant, DEFAULT_ALLOWED_AI_BASE_URLS, normalizeAllowedAiBaseUrls } from './local-ai-assistant.mjs';
 import { AuthError, createAuthSession } from './ineln-auth.mjs';
 import { createInElnClient } from './ineln-protocol.mjs';
 import { PublicationError, publishDocxHeadless } from './ineln-headless-publisher.mjs';
@@ -119,21 +119,83 @@ export async function startGuiServer({
 } = {}) {
   const secret = randomBytes(32).toString('hex');
   const expected = Buffer.from(secret);
-  const logger = createRuntimeLogger({appVersion:'1.0.1'});
+  const logger = createRuntimeLogger({appVersion:'1.0.2'});
   const hooks = {onLog:logger.onLog, rememberSecret:logger.rememberSecret};
   logger.rememberSecret(secret);
   store ??= createCredentialStore(hooks);
   connection = {...connection, ...hooks};
   let origin, directory, current, selection, pending, testedConnection, aiController, busy = false;
   let aiFinished;
-  let template = null, customRules, rulesLoaded;
+  let template = null, customRules, rulesLoaded, customAllowlist = null, allowlistLoaded;
   const overridePath = localAppData && path.join(localAppData, 'InELNAssistant', 'agent-override.md');
+  const allowlistPath = localAppData && path.join(localAppData, 'InELNAssistant', 'ai-allowlist.json');
   const defaultRules = await readFile(defaultRulesFile, 'utf8');
   const attachments = new Map();
   const staged = new Set();
-  function assistantFor(config) {
+  function allowlistError() {
+    return new GuiError('本机 AI 白名单配置文件（ai-allowlist.json）格式无效，请修正后重试或点击“恢复默认白名单”。');
+  }
+  async function allowlistState() {
+    if (!allowlistLoaded) allowlistLoaded = (async () => {
+      if (!allowlistPath) return;
+      let raw;
+      try { raw = await readFile(allowlistPath, 'utf8'); }
+      catch (error) { if (error.code === 'ENOENT') return; throw error; }
+      if (Buffer.byteLength(raw, 'utf8') > 65536) throw allowlistError();
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch { throw allowlistError(); }
+      const entries = Array.isArray(parsed)
+        ? parsed
+        : parsed?.version === 1 && Array.isArray(parsed.allowedBaseUrls) ? parsed.allowedBaseUrls : null;
+      if (!entries) throw allowlistError();
+      try { customAllowlist = normalizeAllowedAiBaseUrls(entries); }
+      catch (error) { throw new GuiError(error instanceof AiError ? error.message : allowlistError().message); }
+    })().catch(error => { allowlistLoaded = undefined; throw error; });
+    await allowlistLoaded;
+    return {
+      allowedBaseUrls: customAllowlist ?? DEFAULT_ALLOWED_AI_BASE_URLS,
+      custom: customAllowlist != null,
+      defaultAllowedBaseUrls: DEFAULT_ALLOWED_AI_BASE_URLS,
+    };
+  }
+  async function changeAllowlist(body) {
+    if (body.reset === true) {
+      if (body.saveLocal === true) {
+        if (!allowlistPath) deny('未配置本机 LOCALAPPDATA，无法保存本机白名单。');
+        await rm(allowlistPath, {force:true});
+      }
+      customAllowlist = null;
+      allowlistLoaded = Promise.resolve();
+      return allowlistState();
+    }
+    let entries;
+    if (Array.isArray(body.allowedBaseUrls)) entries = body.allowedBaseUrls;
+    else if (typeof body.text === 'string') {
+      if (Buffer.byteLength(body.text, 'utf8') > 65536) deny('白名单文本不能超过 64 KiB。');
+      entries = body.text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+    } else {
+      deny('请提供有效的白名单地址列表。');
+    }
+    let normalized;
+    try { normalized = normalizeAllowedAiBaseUrls(entries); }
+    catch (error) { deny(error instanceof AiError ? error.message : '白名单地址格式无效。'); }
+    if (body.saveLocal === true) {
+      if (!allowlistPath) deny('未配置本机 LOCALAPPDATA，无法保存本机白名单。');
+      await mkdir(path.dirname(allowlistPath), {recursive:true});
+      const tmp = allowlistPath + '.' + randomUUID() + '.tmp';
+      try {
+        await writeFile(tmp, JSON.stringify({version:1, allowedBaseUrls:normalized}, null, 2) + '\n', {flag:'wx', mode:0o600});
+        await rename(tmp, allowlistPath);
+      } finally { await rm(tmp, {force:true}); }
+    }
+    customAllowlist = normalized;
+    allowlistLoaded = Promise.resolve();
+    return allowlistState();
+  }
+  async function assistantFor(config) {
+    const { allowedBaseUrls } = await allowlistState();
     logger.rememberSecret(config?.apiKey);
-    return aiFactory({...config,...hooks});
+    return aiFactory({...config, allowedBaseUrls, ...hooks});
   }
   async function rulesState() {
     if (!rulesLoaded) rulesLoaded = (async () => {
@@ -355,7 +417,7 @@ export async function startGuiServer({
     const started = performance.now();
     const controller = new AbortController();
     const {signal} = controller;
-    const assistant = assistantFor(body.ai);
+    const assistant = await assistantFor(body.ai);
     const structure = !chat && body.mode === 'structure';
     const message = typeof body.message === 'string' && body.message.trim();
     const scope = body.scope ?? 'all';
@@ -450,6 +512,7 @@ export async function startGuiServer({
       return {removed:true};
     }
     if (route === '/api/agent-rules') return changeRules(body);
+    if (route === '/api/ai-allowlist') return changeAllowlist(body);
     if (route === '/api/credentials/status') return { saved: await store.has() };
     if (route === '/api/credentials/save') {
       const value = credentials(body);
@@ -465,7 +528,7 @@ export async function startGuiServer({
       selection = pending = testedConnection = null;
       return { saved: false };
     }
-    if (route === '/api/models') return { models: await assistantFor(body.ai).listModels() };
+    if (route === '/api/models') return { models: await (await assistantFor(body.ai)).listModels() };
     if (!current && !['/api/auth/test','/api/mfa','/api/mfa/resend'].includes(route)) deny('请先导入实验记录。');
     if (['/api/publish','/api/blocks/move','/api/bundle/undo','/api/organize-stream','/api/ai/chat-stream'].includes(route)) checkRevision(body.revision);
     if (route === '/api/organize-stream' || route === '/api/ai/chat-stream') return streamAi(body, res, route === '/api/ai/chat-stream');
@@ -479,7 +542,7 @@ export async function startGuiServer({
       return state();
     }
     if (route === '/api/organize') {
-      const bundle = await assistantFor(body.ai).organize(current.bundle);
+      const bundle = await (await assistantFor(body.ai)).organize(current.bundle);
       if (!isDeepStrictEqual(current.bundle,bundle)) { remember(); setBundle(bundle); }
       selection = pending = null;
       return { bundle: current.bundle };
@@ -579,7 +642,7 @@ export async function startGuiServer({
         return res.end(source);
       }
       if (!url.pathname.startsWith('/api/')) deny('请求路径无效。', 404);
-      if (req.method === 'GET' && ['/api/agent-rules','/api/workbench','/api/logs'].includes(url.pathname)) {
+      if (req.method === 'GET' && ['/api/agent-rules','/api/ai-allowlist','/api/workbench','/api/logs'].includes(url.pathname)) {
         if (!sameToken(req.headers['x-local-token'], expected)) deny('本机令牌无效。',403);
         if (url.pathname === '/api/logs') {
           const scope = url.searchParams.get('scope') ?? 'all';
@@ -590,7 +653,8 @@ export async function startGuiServer({
           return json(200,{ok:true,scope,fileName,summary:logger.summary(),content:logger.exportText(scope)});
         }
         if (url.pathname === '/api/workbench' && req.headers['x-wait-for-ai'] === '1') await aiFinished;
-        return json(200,url.pathname === '/api/agent-rules' ? await rulesState() : state());
+        return json(200,url.pathname === '/api/agent-rules' ? await rulesState()
+          : url.pathname === '/api/ai-allowlist' ? await allowlistState() : state());
       }
       if (req.method !== 'POST') deny('请求方法无效。', 405);
       if (req.headers.origin !== origin || !sameToken(req.headers['x-local-token'], expected)) deny('本机令牌或请求来源无效。', 403);
@@ -612,7 +676,7 @@ export async function startGuiServer({
       const fallback = route === '/api/publish' || route === '/api/mfa'
         ? publishFailure(error)
         : route.startsWith('/api/credentials/') ? '无法访问当前 Windows 用户的加密凭据。'
-        : ['/api/models', '/api/organize'].includes(route) ? '本地 AI 请求失败，请检查私网地址、模型设置和返回格式。' : '本机操作失败。';
+        : ['/api/models', '/api/organize'].includes(route) ? 'AI 请求失败，请检查允许的服务地址、API Key、模型设置和返回格式。' : '本机操作失败。';
       const status = error instanceof AuthError ? 401 : error instanceof GuiError ? error.status : 400;
       const rejected = status < 500 && (error instanceof GuiError || error instanceof AuthError);
       logRequest(rejected ? 'warn' : 'error',rejected ? 'gui.reject' : 'gui.failure',status);

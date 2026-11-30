@@ -483,3 +483,30 @@ test('publish forwards snapshot revision and duplicate opt-in, and distinguishes
     assert.equal(get('report').text.includes('已跳过同名文件：纸卡.txt'),i !== 1);
   }
 });
+
+test('AI allowlist panel lazy-loads on expand, saves updates and refreshes datalist options', async () => {
+  const defaults = ['http://console.cfff.fudan.edu.cn/token/v1', 'https://console.cfff.fudan.edu.cn/token/v1'];
+  const custom = ['https://school.example.invalid/token/v1'];
+  const {get, calls} = workspace(async (url, body, options) => {
+    if (url === '/api/ai-allowlist') {
+      if (options.method === 'GET' || body.reset) return Response.json({allowedBaseUrls: defaults, custom: false});
+      assert.deepEqual(body, {text: custom[0], saveLocal: true});
+      return Response.json({allowedBaseUrls: custom, custom: true});
+    }
+    assert.fail('unexpected API call ' + url);
+  });
+  await until(() => calls.length >= 2);
+  assert.deepEqual(calls.map(c => c.url), ['/api/credentials/status', '/api/workbench']);
+  get('allowlistPanel').open = true;
+  await get('allowlistPanel').ontoggle();
+  assert.match(get('aiAllowlist').value, /console\.cfff\.fudan\.edu\.cn/);
+  assert.equal(get('aiAllowlist').disabled, false);
+  get('aiAllowlist').value = custom[0];
+  get('saveAllowlistLocal').checked = true;
+  await get('saveAllowlist').onclick();
+  assert.match(get('allowlistStatus').textContent, /自定义/);
+  assert.deepEqual(get('aiBaseList').children.map(option => option.value), ['http://127.0.0.1:8000/v1', custom[0]]);
+  await get('resetAllowlist').onclick();
+  assert.match(get('allowlistStatus').textContent, /默认白名单/);
+  assert.deepEqual(get('aiBaseList').children.map(option => option.value), ['http://127.0.0.1:8000/v1', ...defaults]);
+});

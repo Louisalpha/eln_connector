@@ -5,7 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCredentialStore, defaultCredentialPath } from '../src/credential-store.mjs';
-import { AiError, createLocalAiAssistant, isPrivateAiAddress } from '../src/local-ai-assistant.mjs';
+import {
+  AiError, createLocalAiAssistant, DEFAULT_ALLOWED_AI_BASE_URLS,
+  isPrivateAiAddress, normalizeAllowedAiBaseUrl, normalizeAllowedAiBaseUrls,
+} from '../src/local-ai-assistant.mjs';
 import { createRuntimeLogger } from '../src/runtime-logger.mjs';
 
 async function workDir(t) {
@@ -428,4 +431,120 @@ test('polish preserves adjacent measurement units and pH/OD labels while accepti
   assert.match(result.bundle.procedureHtml,/<p>纸宽 5 mm<\/p>/);
   assert.match(result.bundle.procedureHtml,/<p>用量为 2mL<\/p>/);
   assert.match(result.changes[0].reason,/单位/);
+});
+
+test('AI allowlist includes Fudan CFFF defaults, rejects path/port/DNS bypasses and pins dual-stack addresses', async t => {
+  assert.deepEqual(DEFAULT_ALLOWED_AI_BASE_URLS, [
+    'http://console.cfff.fudan.edu.cn/token/v1',
+    'https://console.cfff.fudan.edu.cn/token/v1',
+  ]);
+  assert.equal(normalizeAllowedAiBaseUrl('HTTP://Console.CFFF.Fudan.edu.cn:80/token/v1/'), 'http://console.cfff.fudan.edu.cn/token/v1');
+  assert.deepEqual(normalizeAllowedAiBaseUrls([]), []);
+  assert.deepEqual(
+    normalizeAllowedAiBaseUrls(['https://console.cfff.fudan.edu.cn:443/token/v1/', 'https://console.cfff.fudan.edu.cn/token/v1']),
+    ['https://console.cfff.fudan.edu.cn/token/v1']
+  );
+  for (const invalid of [
+    '', 'console.cfff.fudan.edu.cn/token/v1', 'ftp://console.cfff.fudan.edu.cn/token/v1',
+    'https://*.fudan.edu.cn/token/v1', 'https://u:p@console.cfff.fudan.edu.cn/token/v1',
+    'https://console.cfff.fudan.edu.cn/token/v1?x=1', 'https://console.cfff.fudan.edu.cn/token/v1#frag',
+    'https://console.cfff.fudan.edu.cn/token//v1', 'https://console.cfff.fudan.edu.cn/token/../v1',
+    'https://console.cfff.fudan.edu.cn:0/token/v1', 'https://console.cfff.fudan.edu.cn:080/token/v1',
+    'https://console.cfff.fudan.edu.cn:65536/token/v1', 'http://0.0.0.0/v1', 'http://169.254.169.254/latest',
+    'http://224.0.0.1/v1', 'http://127.000.0.1/v1', 'http://2130706433/v1', 'http://0x7f000001/v1',
+    'https://example.invalid/' + 'a'.repeat(500),
+  ]) {
+    assert.throws(() => normalizeAllowedAiBaseUrl(invalid), AiError, invalid);
+  }
+  assert.throws(() => normalizeAllowedAiBaseUrls(Array.from({length:65}, (_,i)=>'https://s'+i+'.example.invalid/v1')), AiError);
+
+  let dnsCalls = 0;
+  for (const blocked of [
+    'http://console.cfff.fudan.edu.cn/token/v10',
+    'http://console.cfff.fudan.edu.cn/other/v1',
+    'http://console.cfff.fudan.edu.cn/token/v1/../admin',
+    'http://console.cfff.fudan.edu.cn:8080/token/v1',
+    'http://console.cfff.fudan.edu.cn.evil.example/token/v1',
+    'https://api.openai.com/v1',
+  ]) {
+    const ai = createLocalAiAssistant({baseUrl: blocked, resolve: () => { dnsCalls++; }});
+    await assert.rejects(ai.listModels(), /局域网地址/, blocked);
+  }
+  assert.equal(dnsCalls, 0);
+
+  // Default Fudan URLs pass apiBase() and trigger DNS verification, rejecting unroutable DNS answers.
+  for (const allowedUrl of [
+    'http://console.cfff.fudan.edu.cn/token/v1',
+    'https://console.cfff.fudan.edu.cn/token/v1',
+    'http://console.cfff.fudan.edu.cn/token',
+  ]) {
+    for (const badRecord of [
+      {family: 4, address: '0.0.0.0'},
+      {family: 4, address: '169.254.169.254'},
+      {family: 4, address: '224.0.0.1'},
+      {family: 6, address: '::'},
+      {family: 6, address: 'fe80::1'},
+      {family: 6, address: 'ff02::1'},
+      {family: 6, address: '::ffff:169.254.169.254'},
+    ]) {
+      const ai = createLocalAiAssistant({
+        baseUrl: allowedUrl,
+        resolve: () => [{family: 4, address: '203.0.113.10'}, badRecord],
+      });
+      await assert.rejects(ai.listModels(), /局域网地址/, allowedUrl + ' -> ' + badRecord.address);
+    }
+  }
+
+  // Empty allowlist still permits loopback/private LAN and rejects Fudan URL.
+  const privateOnly = createLocalAiAssistant({
+    baseUrl: 'http://console.cfff.fudan.edu.cn/token/v1',
+    allowedBaseUrls: [],
+    resolve: () => { assert.fail('must not resolve when excluded from allowlist'); },
+  });
+  await assert.rejects(privateOnly.listModels(), /局域网地址/);
+
+  // Routable public IPv4 / IPv6 records pass pinAddress() (network unreachable/refused only after pinning).
+  for (const record of [{family: 4, address: '203.0.113.10'}, {family: 6, address: '2001:db8::10'}]) {
+    let sawHost;
+    const ai = createLocalAiAssistant({
+      baseUrl: 'http://console.cfff.fudan.edu.cn/token/v1',
+      resolve: host => { sawHost = host; return [record]; },
+    }, {idleTimeoutMs: 250});
+    const abort = AbortSignal.timeout(80);
+    await assert.rejects(ai.listModels({signal: abort}), err => err instanceof AiError && !/白名单|局域网地址/.test(err.message));
+    assert.equal(sawHost, 'console.cfff.fudan.edu.cn');
+  }
+
+  // Dual-stack pinned records fall back from unreachable ::1 to listening 127.0.0.1 without second DNS lookup.
+  const requests = [];
+  const port = await listen(t, (req, res) => {
+    requests.push({url: req.url, host: req.headers.host, auth: req.headers.authorization});
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({data: [{id: 'fudan-mock-model'}]}));
+  });
+  const logs = createRuntimeLogger();
+  const apiKey = 'sk-fudan-fixture-999';
+  let resolveCount = 0;
+  const dualStackAi = createLocalAiAssistant({
+    baseUrl: 'http://console.cfff.fudan.edu.cn:' + port + '/token',
+    apiKey,
+    allowedBaseUrls: ['http://console.cfff.fudan.edu.cn:' + port + '/token/v1'],
+    rememberSecret: v => logs.rememberSecret(v),
+    onLog: (...args) => logs.onLog(...args),
+    resolve: (host, options) => {
+      resolveCount++;
+      assert.equal(host, 'console.cfff.fudan.edu.cn');
+      assert.equal(options.all, true);
+      return [{family: 6, address: '::1'}, {family: 4, address: '127.0.0.1'}];
+    },
+  });
+  assert.deepEqual(await dualStackAi.listModels(), ['fudan-mock-model']);
+  assert.equal(resolveCount, 1);
+  assert.equal(requests[0].url, '/token/v1/models');
+  assert.equal(requests[0].host, 'console.cfff.fudan.edu.cn:' + port);
+  assert.equal(requests[0].auth, 'Bearer ' + apiKey);
+  for (const output of [logs.exportText('all'), logs.exportText('warn')]) {
+    assert.ok(!output.includes(apiKey));
+    assert.ok(!output.includes('console.cfff.fudan.edu.cn'));
+  }
 });

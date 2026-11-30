@@ -42,10 +42,22 @@
           <label class="choice"><input type="radio" name="mode" value="template"><span>模板 / 规则离线直传<small>保留原文，使用本机编译器生成预览</small></span></label>
           <label class="choice"><input type="radio" name="mode" value="ai"><span>本地 AI 仅逐句润色<small>分批修订正文，保留原有章节、数字与表格</small></span></label>
           <div id="aiOptions">
-            <label>API 地址<input id="aiBase" type="text" placeholder="http://127.0.0.1:8000/v1" autocomplete="off"></label>
+            <label>API 地址<input id="aiBase" type="text" list="aiBaseList" placeholder="http://127.0.0.1:8000/v1 或 http://console.cfff.fudan.edu.cn/token/v1" autocomplete="off"></label>
+            <datalist id="aiBaseList">
+              <option value="http://127.0.0.1:8000/v1"></option>
+              <option value="http://console.cfff.fudan.edu.cn/token/v1"></option>
+              <option value="https://console.cfff.fudan.edu.cn/token/v1"></option>
+            </datalist>
             <label>API Key（选填）<input id="aiKey" type="password" autocomplete="off"></label>
             <div class="inline"><label>模型<input id="aiModel" type="text" list="modelList"><datalist id="modelList"></datalist></label><button id="models">读取模型</button></div>
           </div>
+          <details id="allowlistPanel"><summary>允许的学校 / 机构 AI 地址白名单</summary>
+            <p class="hint">除本机与局域网私网外，仅允许访问下方白名单中的接口地址（每行一条，支持 # 注释；未列入的公网 API 会被拦截）。勾选保存到本机后写入 %LOCALAPPDATA%\InELNAssistant\ai-allowlist.json，也可直接编辑该文件。</p>
+            <label>白名单地址（每行一条）<textarea id="aiAllowlist" rows="4" disabled></textarea></label>
+            <label class="check"><input type="checkbox" id="saveAllowlistLocal">同时保存为当前 Windows 用户的本机白名单</label>
+            <div class="actions left"><button type="button" id="saveAllowlist" disabled>应用白名单</button><button type="button" id="resetAllowlist">恢复默认白名单</button></div>
+            <p id="allowlistStatus" role="status"></p>
+          </details>
           <details id="rulesPanel"><summary>内置 AI 整理规范（agent.md）</summary>
             <label>整理规范<textarea id="agentRules" rows="12" disabled></textarea></label>
             <label class="check"><input type="checkbox" id="saveRulesLocal">同时保存为当前 Windows 用户的本地偏好</label>

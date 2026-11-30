@@ -58,7 +58,7 @@ function portableFiles(portableDir) {
   function walk(relativeDir) {
     for (const entry of readdirSync(path.join(portableDir,relativeDir), {withFileTypes:true})) {
       const name = path.posix.join(relativeDir,entry.name);
-      if (/\.(?:cookie|dpapi|docx|pdf)(?:\.|$)|^agent-override\.md$/i.test(entry.name)) {
+      if (/\.(?:cookie|dpapi|docx|pdf)(?:\.|$)|^(?:agent-override\.md|ai-allowlist\.json)$/i.test(entry.name)) {
         throw new Error('便携包包含禁止分发的文件：' + name);
       }
       if (entry.isDirectory() && expectedDirs.has(name)) walk(name);

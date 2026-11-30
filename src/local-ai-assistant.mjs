@@ -7,11 +7,19 @@ import http from 'node:http';
 import https from 'node:https';
 import { isIPv4, isIPv6 } from 'node:net';
 
+// 可在此维护默认内置的学校 / 机构受信任 AI API 地址白名单；本机与局域网私网地址始终默认允许。
+export const DEFAULT_ALLOWED_AI_BASE_URLS = Object.freeze([
+  'http://console.cfff.fudan.edu.cn/token/v1',
+  'https://console.cfff.fudan.edu.cn/token/v1',
+]);
+
 export class AiError extends Error {
   constructor(message, code = 'AI_ERROR') { super(message); this.name = 'AiError'; this.code = code; }
 }
-const forbiddenTarget = () => new AiError('AI 服务必须使用允许的本机或局域网地址。');
-const networkError = () => new AiError('无法连接局域网 AI 服务或连接已中断，请检查服务地址。');
+const forbiddenTarget = () => new AiError('AI 服务必须使用本机、局域网地址，或已加入白名单的学校 / 机构地址。');
+const invalidAllowlistEntry = () => new AiError('白名单地址必须为有效的 http:// 或 https:// 地址，且不能包含通配符、账号密码或查询参数。');
+const invalidAllowlistList = () => new AiError('AI 地址白名单格式无效，应为不超过 64 条有效地址的数组。');
+const networkError = () => new AiError('无法连接 AI 服务或连接已中断，请检查服务地址。');
 const cancelled = () => new AiError('已停止整理，已完成的修改已保留。', 'ABORTED');
 
 export function isPrivateAiAddress(address) {
@@ -21,34 +29,139 @@ export function isPrivateAiAddress(address) {
   return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-function apiBase(raw) {
-  // Check the authority before WHATWG URL normalizes integer, hex and octal IPv4 spellings.
-  const match = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::[0-9]+)?(\/[a-z0-9_./-]*)?$/i.exec(raw);
-  if (!match) throw forbiddenTarget();
-  const hostname = match[1].toLowerCase();
-  const labels = hostname.split('.');
-  const named = labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
-    (labels.length === 1 || labels.at(-1) === 'local') && !/^(?:0x[0-9a-f]+|\d+)$/i.test(hostname);
-  let url;
-  try { url = new URL(raw); } catch { throw forbiddenTarget(); }
-  if (url.hostname !== hostname || (hostname !== '[::1]' && !isPrivateAiAddress(hostname) && !named)) {
-    throw forbiddenTarget();
-  }
-  let prefix = url.pathname.replace(/\/+$/, '');
-  if (!prefix.endsWith('/v1')) prefix += '/v1';
-  url.pathname = prefix + '/';
-  return url;
+function isStrictIPv4(host) {
+  const parts = host.split('.');
+  return parts.length === 4 && parts.every(part => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
 }
 
-async function pinAddress(host, resolve) {
-  if (isPrivateAiAddress(host)) return {address: host, family: isIPv6(host) ? 6 : 4};
+function expandIPv6(address) {
+  if (typeof address !== 'string' || !address || address.includes('%')) return null;
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part, allowIPv4Tail) => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const groups = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (allowIPv4Tail && i === tokens.length - 1 && token.includes('.')) {
+        if (!isStrictIPv4(token)) return null;
+        const [a, b, c, d] = token.split('.').map(Number);
+        groups.push((a << 8) | b, (c << 8) | d);
+      } else if (/^[0-9a-f]{1,4}$/i.test(token)) {
+        groups.push(Number.parseInt(token, 16));
+      } else {
+        return null;
+      }
+    }
+    return groups;
+  };
+  const head = parsePart(halves[0], halves.length === 1);
+  if (!head) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const tail = parsePart(halves[1], true);
+  if (!tail || head.length + tail.length >= 8) return null;
+  return [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail];
+}
+
+function isRoutableAiAddress(address) {
+  if (isPrivateAiAddress(address)) return true;
+  if (isIPv4(address)) {
+    const [a, b] = address.split('.').map(Number);
+    return a !== 0 && !(a === 169 && b === 254) && a < 224;
+  }
+  if (isIPv6(address)) {
+    const groups = expandIPv6(address);
+    if (!groups || groups.every(group => group === 0)) return false;
+    if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xff00) === 0xff00) return false;
+    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 &&
+        groups[4] === 0 && groups[5] === 0xffff) {
+      const ipv4 = [(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff].join('.');
+      return isRoutableAiAddress(ipv4);
+    }
+    return true;
+  }
+  return false;
+}
+
+function parseEndpoint(raw, errorFactory) {
+  if (typeof raw !== 'string') throw errorFactory();
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) throw errorFactory();
+  // Check the authority before WHATWG URL normalizes integer, hex and octal IPv4 spellings.
+  const match = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::([0-9]+))?(\/[a-z0-9_./-]*)?$/i.exec(trimmed);
+  if (!match) throw errorFactory();
+  if (match[2] !== undefined && (/^0/.test(match[2]) || Number(match[2]) > 65535)) throw errorFactory();
+  const rawPath = match[3] || '';
+  if (rawPath.includes('//') || rawPath.split('/').some(segment => segment === '.' || segment === '..')) {
+    throw errorFactory();
+  }
+  const hostname = match[1].toLowerCase();
+  const ipv4 = isStrictIPv4(hostname);
+  const labels = hostname.split('.');
+  if (hostname !== '[::1]' && !ipv4) {
+    const validDomain = labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
+      !/^(?:0x[0-9a-f]+|\d+)$/i.test(hostname) && !(labels.length > 1 && /^\d+$/.test(labels.at(-1)));
+    if (!validDomain) throw errorFactory();
+  }
+  let url;
+  try { url = new URL(trimmed); } catch { throw errorFactory(); }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') ||
+      url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '' ||
+      url.hostname !== hostname) {
+    throw errorFactory();
+  }
+  const pathPrefix = url.pathname.replace(/\/+$/, '');
+  return { url, hostname, labels, ipv4, pathPrefix };
+}
+
+export function normalizeAllowedAiBaseUrl(raw) {
+  const { url, hostname, ipv4, pathPrefix } = parseEndpoint(raw, invalidAllowlistEntry);
+  if (ipv4 && !isRoutableAiAddress(hostname)) throw invalidAllowlistEntry();
+  return url.origin + pathPrefix;
+}
+
+export function normalizeAllowedAiBaseUrls(list) {
+  if (!Array.isArray(list) || list.length > 64) throw invalidAllowlistList();
+  const seen = new Set();
+  for (const item of list) seen.add(normalizeAllowedAiBaseUrl(item));
+  return Object.freeze([...seen]);
+}
+
+function parseAllowlistRules(allowedBaseUrls) {
+  return normalizeAllowedAiBaseUrls(allowedBaseUrls).map(entry => {
+    const parsed = new URL(entry);
+    return { origin: parsed.origin, pathPrefix: parsed.pathname.replace(/\/+$/, '') };
+  });
+}
+
+function apiBase(raw, allowlistRules = []) {
+  const { url, hostname, labels, ipv4, pathPrefix } = parseEndpoint(raw, forbiddenTarget);
+  const prefix = pathPrefix.endsWith('/v1') ? pathPrefix : pathPrefix + '/v1';
+  url.pathname = prefix + '/';
+  const allowPublicDns = allowlistRules.some(rule =>
+    url.origin === rule.origin &&
+    (rule.pathPrefix === '' || prefix === rule.pathPrefix || prefix.startsWith(rule.pathPrefix + '/')));
+  if (!allowPublicDns) {
+    const named = !ipv4 && (labels.length === 1 || labels.at(-1) === 'local');
+    if (hostname !== '[::1]' && !isPrivateAiAddress(hostname) && !named) throw forbiddenTarget();
+  }
+  return { url, allowPublicDns };
+}
+
+async function pinAddress(host, resolve, allowPublicDns = false) {
+  if (allowPublicDns ? isRoutableAiAddress(host) : isPrivateAiAddress(host)) {
+    return [{ address: host, family: isIPv6(host) ? 6 : 4 }];
+  }
+  if (isIPv4(host) || isIPv6(host)) throw forbiddenTarget();
   let records;
-  try { records = await resolve(host, {all: true, verbatim: true}); }
+  try { records = await resolve(host, { all: true, verbatim: true }); }
   catch { throw networkError(); }
+  const validAddress = allowPublicDns ? isRoutableAiAddress : isPrivateAiAddress;
   if (!Array.isArray(records) || !records.length || records.some(record =>
-    !record || !isPrivateAiAddress(record.address) ||
+    !record || !validAddress(record.address) ||
     record.family !== (isIPv6(record.address) ? 6 : 4))) throw forbiddenTarget();
-  return records[0];
+  return records.map(({ address, family }) => ({ address, family }));
 }
 
 const maxResponse = 4 * 1024 * 1024;
@@ -66,13 +179,19 @@ async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta
   }
   const response = await new Promise((resolve, reject) => {
     const transport = url.protocol === 'https:' ? https : http;
-    // Keep the original Host/TLS name. The socket's lookup always returns the verified address.
+    // Keep the original Host/TLS name. The socket's lookup always returns the verified address(es).
     // Native http(s) never follows a redirect. Every 3xx is treated as redirect: 'error'.
-    const request = transport.request(url, {
-      headers, method: body ? 'POST' : 'GET', agent: false, family: pinned.family,
-      autoSelectFamily: false, signal,
-      lookup: (_host, _options, callback) => callback(null, pinned.address, pinned.family),
-    }, resolve);
+    const requestOptions = {
+      headers, method: body ? 'POST' : 'GET', agent: false, signal,
+      autoSelectFamily: pinned.length > 1,
+      lookup: (_host, options, callback) => {
+        if (typeof options === 'function') return options(null, pinned[0].address, pinned[0].family);
+        if (options?.all) return callback(null, pinned.map(record => ({ ...record })));
+        return callback(null, pinned[0].address, pinned[0].family);
+      },
+    };
+    if (pinned.length === 1) requestOptions.family = pinned[0].family;
+    const request = transport.request(url, requestOptions, resolve);
     request.on('error', reject);
     request.end(body);
   });
@@ -81,7 +200,7 @@ async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta
     onStatus(response.statusCode);
     if (response.statusCode !== 200) throw new AiError(response.statusCode === 404
       ? '未找到 AI 模型或接口，请检查模型名和 API 地址。'
-      : '局域网 AI 服务返回 HTTP ' + response.statusCode + '，请检查服务设置。');
+      : 'AI 服务返回 HTTP ' + response.statusCode + '，请检查服务设置或 API Key。');
     const stream = delta && /^text\/event-stream\b/i.test(response.headers['content-type'] || '');
     response.setEncoding('utf8');
     let pending = '';
@@ -503,7 +622,8 @@ function applyPatches(doc, patches, scope, targets) {
   return {appliedCount,warnings:[...new Set(warnings)]};
 }
 
-export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '', resolve = lookup,
+export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '',
+  allowedBaseUrls = DEFAULT_ALLOWED_AI_BASE_URLS, resolve = lookup,
   onLog: configuredLog, rememberSecret: configuredRemember} = {},
   {idleTimeoutMs = 120000, onLog = configuredLog, rememberSecret = configuredRemember} = {}) {
   if (typeof rememberSecret === 'function' && typeof apiKey === 'string' && apiKey) rememberSecret(apiKey);
@@ -532,7 +652,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   }
   async function api(operation, resource, payload, external, delta) {
     if (external?.aborted) throw cancelled();
-    const base = apiBase(baseUrl.trim());
+    const { url: base, allowPublicDns } = apiBase(baseUrl.trim(), parseAllowlistRules(allowedBaseUrls));
     if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey)) throw new AiError('AI API Key 格式错误。');
     const controller = new AbortController();
     const signal = external ? AbortSignal.any([external, controller.signal]) : controller.signal;
@@ -545,13 +665,13 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     });
     try {
       const started = performance.now();
-      const pinned = await Promise.race([pinAddress(base.hostname.replace(/^\[|\]$/g, ''), resolve), interrupted]);
+      const pinned = await Promise.race([pinAddress(base.hostname.replace(/^\[|\]$/g, ''), resolve, allowPublicDns), interrupted]);
       const onStatus = httpStatus => emitLog(onLog,httpStatus === 200 ? 'info' : 'warn','ai.http',
         {operation,httpStatus,durationMs:Math.round(performance.now()-started)});
       return await readResponse(new URL(resource, base), pinned, apiKey, payload, signal, () => timer.refresh(), delta, onStatus);
     } catch (error) {
       if (external?.aborted) throw cancelled();
-      if (controller.signal.aborted) throw new AiError('局域网 AI 服务连续 120 秒未返回数据，请检查模型状态。');
+      if (controller.signal.aborted) throw new AiError('AI 服务连续 120 秒未返回数据，请检查模型状态。');
       throw error instanceof AiError ? error : networkError();
     } finally {
       clearTimeout(timer);
@@ -561,7 +681,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   const listModels = track('models', async ({signal} = {}) => {
     if (!active) return [];
     const json = await api('models','models', undefined, signal);
-    if (!Array.isArray(json?.data)) throw new AiError('无法读取局域网 AI 模型列表。');
+    if (!Array.isArray(json?.data)) throw new AiError('无法读取 AI 模型列表。');
     return json.data.map(item => item?.id).filter(id => typeof id === 'string' && id.trim());
   }, ids => ({count:ids.length}));
   async function organizeDetailed(bundle, {signal, onProgress = () => {}} = {}) {
@@ -572,7 +692,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     let result = bundle;
     if (total) {
       const selected = model || (await listModels({signal}))[0];
-      if (typeof selected !== 'string' || !selected.trim()) throw new AiError('未找到可用的局域网 AI 模型。');
+      if (typeof selected !== 'string' || !selected.trim()) throw new AiError('未找到可用的 AI 模型。');
       for (const [i, batch] of batches.entries()) {
         if (signal?.aborted) throw cancelled();
         const progress = {batch:i+1, totalBatches:batches.length, section:batch.section, completed:changes.length, total};
@@ -615,9 +735,9 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   }
   async function structuredRequest(operation, format, {agentRules, referenceTemplate, signal, onProgress}) {
     if (signal?.aborted) throw cancelled();
-    if (!active) throw new AiError('请先启用并配置本机或局域网 AI。');
+    if (!active) throw new AiError('请先启用并配置允许的 AI 服务地址。');
     const selected = model || (await listModels({signal}))[0];
-    if (!selected) throw new AiError('未找到可用的局域网 AI 模型。');
+    if (!selected) throw new AiError('未找到可用的 AI 模型。');
     const rules = agentRules?.trim() || await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8');
     const summary = referenceTemplate ? extractTemplateSummary(referenceTemplate) : '';
     const system = [rules, blockFormat, format,

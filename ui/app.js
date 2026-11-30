@@ -275,7 +275,7 @@ function renderAiEvent(event, chat) {
 }
 async function organizePreview(chat = false, retry = false) {
   const ai = aiConfig();
-  if (!ai.baseUrl) throw new Error('请先在导入页填写本地 AI 地址。');
+  if (!ai.baseUrl) throw new Error('请先在导入页填写允许的 AI 服务地址。');
   const prompt = $('chatInput').value.trim();
   if (chat && !prompt) throw new Error('请输入问题或修改要求。');
   const targetBlockIds = [...new Set(Array.from(prompt.matchAll(/@([PR]\d+)\b/gi), match => match[1].toUpperCase()))];
@@ -302,8 +302,8 @@ async function organizePreview(chat = false, retry = false) {
   $('stopChat').hidden = !chat;
   $('stopChat').disabled = true;
   renderBlockList();
-  $('chatStatus').textContent = chat ? '本地 AI 正在处理…' : '';
-  $('aiActivity').textContent = '连接私网模型…';
+  $('chatStatus').textContent = chat ? 'AI 服务正在处理…' : '';
+  $('aiActivity').textContent = '连接 AI 服务…';
   message('正在整理，可滚动核对下方预览。');
   const start = Date.now();
   const tick = () => { $('aiTime').textContent = '已耗时 ' + Math.floor((Date.now()-start)/1000) + ' 秒'; };
@@ -394,7 +394,7 @@ $('models').onclick = run(async () => {
   $('modelList').replaceChildren(...models.map(id => new Option(id, id)));
   if (!$('aiModel').value && models.length) $('aiModel').value = models[0];
   message('可选模型 ' + models.length + ' 个。');
-}, '正在读取私网模型列表…');
+}, '正在读取 AI 模型列表…');
 async function importSource(useText) {
   const file = $('docx').files?.[0];
   const text = $('rawNotes').value;
@@ -425,7 +425,7 @@ async function importSource(useText) {
     await organizePreview();
     return;
   }
-  message(ai.enabled ? '已生成离线预览。填写本地 AI 地址后可运行智能整理。' : '预览已生成。');
+  message(ai.enabled ? '已生成离线预览。填写允许的 AI 地址后可运行智能整理。' : '预览已生成。');
 }
 $('importText').onclick = run(() => importSource(true), '正在本机导入流水账…');
 $('preview').onclick = run(() => importSource(false), '正在本机解析记录…');
@@ -446,6 +446,28 @@ $('templateFile').onchange = run(async () => {
   finally { $('templateFile').value = ''; }
 }, '正在提取参考模板骨架…');
 $('clearTemplate').onclick = run(async () => { await request('template/clear'); displayTemplate(null); });
+let allowlistLoaded = false;
+function displayAllowlist(result) {
+  $('aiAllowlist').value = (result.allowedBaseUrls || []).join('\n');
+  $('aiAllowlist').disabled = $('saveAllowlist').disabled = false;
+  $('allowlistStatus').textContent = result.custom ? '当前使用自定义白名单。' : '当前使用默认白名单（含复旦 CFFF）。';
+  const options = ['http://127.0.0.1:8000/v1', ...(result.allowedBaseUrls || [])];
+  $('aiBaseList').replaceChildren(...[...new Set(options)].map(url => {
+    const option = document.createElement('option');
+    option.value = url;
+    return option;
+  }));
+  allowlistLoaded = true;
+}
+$('allowlistPanel').ontoggle = async () => {
+  if (!$('allowlistPanel').open || allowlistLoaded) return;
+  try { await ready; displayAllowlist(await request('ai-allowlist', null, null, 'GET')); }
+  catch (error) { $('allowlistStatus').textContent = error.message; }
+};
+$('saveAllowlist').onclick = run(async () => displayAllowlist(
+  await request('ai-allowlist', {text:$('aiAllowlist').value, saveLocal:$('saveAllowlistLocal').checked})));
+$('resetAllowlist').onclick = run(async () => displayAllowlist(
+  await request('ai-allowlist', {reset:true, saveLocal:$('saveAllowlistLocal').checked})));
 let rulesLoaded = false;
 function displayRules(result) {
   $('agentRules').value = result.rules;

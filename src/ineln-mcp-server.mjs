@@ -444,7 +444,7 @@ async function dispatch(req, deps) {
       const wanted = req.params?.protocolVersion;
       return result({
         protocolVersion: supportedVersions.includes(wanted) ? wanted : supportedVersions[0],
-        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.0.1' },
+        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.0.2' },
       });
     }
     case 'ping': return result({});

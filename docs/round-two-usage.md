@@ -103,7 +103,7 @@ $node24 = (Get-Command node.exe).Source
 
 工作台可先通过 `POST /api/auth/test` 测试登录，只读统计记录本和草稿。桌面窗口使用独立会话，首次邮箱验证可直接重输四位码，或通过 `POST /api/mfa/resend` 重新请求。微信扫码等无密码登录可用本次会话内的浏览器 Cookie。
 
-选择局域网 AI 后，第二步通过 `POST /api/organize-stream` 接收逐批 NDJSON 进度、修改明细和最新文稿，预览可滚动。点击停止会调用 `POST /api/organize/cancel`，保留服务端已完成的批次。重新执行时从当前文稿开始。
+选择本机、局域网或已加白名单的学校 AI 接口（默认内置 `http://console.cfff.fudan.edu.cn/token/v1` 与 `https://console.cfff.fudan.edu.cn/token/v1`；可通过 `GET/POST /api/ai-allowlist`、本机 `%LOCALAPPDATA%\InELNAssistant\ai-allowlist.json` 或 `src/local-ai-assistant.mjs` 的 `DEFAULT_ALLOWED_AI_BASE_URLS` 维护，仍阻断未加白名单的公网域名、非单播地址及跨站重定向）后，第二步通过 `POST /api/organize-stream` 接收逐批 NDJSON 进度、修改明细和最新文稿，预览可滚动。点击停止会调用 `POST /api/organize/cancel`，保留服务端已完成的批次。重新执行时从当前文稿开始。
 
 发布 JS 接口可传 `docxPath`、`bundlePath` 或内存 `bundle`。用 `compileDocxBuffer(bytes,{fileName,localMediaReferences:true})` 生成带内嵌媒体字节和 `media/...` 引用的内存包。目标三选一：`expId`、`expNum`、显式 `createNewPage:true` 配合 `bookId`。用 `attachDocx:true` 和 `extraAttachmentPaths` 指定附件。来源是 bundle 时，另传 `originalDocxPath` 指向原 Word。MCP 新工具 `eln_list_targets` 只读列出记录本、模板和候选实验，`eln_publish_docx_headless` 支持对应的下划线命名参数。可在 `tools/list` 查看完整输入定义。
 

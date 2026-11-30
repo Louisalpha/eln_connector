@@ -68,5 +68,5 @@ summary { cursor:pointer; font-weight:600 }.preview-grid { display:grid; grid-te
 #conversation { max-height:380px; overflow:auto; display:grid; gap:10px } #conversation:empty { display:none }
 .bubble { padding:10px 14px; border-radius:8px; background:#eef5f0; width:fit-content; max-width:95% }
 .bubble.user { justify-self:end; background:#f1f2ed }.bubble strong { font-size:13px }.bubble p { margin:4px 0; white-space:pre-wrap; overflow-wrap:anywhere }
-#rulesStatus,#chatStatus,#templateStatus { font-size:14px; color:#465f51 }#rulesPanel { margin-top:18px }
+#rulesStatus,#allowlistStatus,#chatStatus,#templateStatus { font-size:14px; color:#465f51 }#rulesPanel,#allowlistPanel { margin-top:18px }
 @media(max-width:1050px){.preview-grid { grid-template-columns:1fr }.preview-grid iframe{height:325px}}

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import http from 'node:http';
 import path from 'node:path';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm, rmdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { openWorkbench, startGuiServer } from '../src/local-gui-server.mjs';
@@ -683,4 +683,85 @@ test('a lost streaming client records an error immediately while the AI operatio
     assert.match(logs.content,/\[ERROR\] \[gui\.stream_error\]/);
     assert.doesNotMatch(logs.content,/纸卡试写/);
   } finally { request.destroy(); release.resolve(); }
+});
+
+test('AI allowlist enforces token auth, persists per-user JSON, recovers from broken config and blocks client bypass', async t => {
+  const localAppData = await mkdtemp(path.join(testDirectory, '.test-allowlist-'));
+  const settings = path.join(localAppData, 'InELNAssistant');
+  const savedFile = path.join(settings, 'ai-allowlist.json');
+  t.after(async () => {
+    await rm(savedFile, {force:true});
+    await rmdir(settings).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await rmdir(localAppData);
+  });
+
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({data: [{id: 'school-model'}]}));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const loopbackPort = server.address().port;
+  const customLoopbackUrl = 'http://127.0.0.1:' + loopbackPort + '/school/v1';
+
+  const a = await gui(t, {localAppData});
+  const getAllowlist = (app, headers = app.headers) => fetch(app.origin + '/api/ai-allowlist', {headers});
+  assert.equal((await getAllowlist(a, {})).status, 403);
+  assert.equal((await getAllowlist(a, {...a.headers, origin: 'http://outside.invalid'})).status, 403);
+
+  const initial = await (await getAllowlist(a)).json();
+  assert.equal(initial.custom, false);
+  assert.ok(initial.allowedBaseUrls.includes('http://console.cfff.fudan.edu.cn/token/v1'));
+  assert.ok(initial.allowedBaseUrls.includes('https://console.cfff.fudan.edu.cn/token/v1'));
+
+  // Forging body.ai.allowedBaseUrls cannot bypass server-side allowlist.
+  const forged = await a.api('models', {
+    ai: {baseUrl: 'https://outside.invalid/v1', allowedBaseUrls: ['https://outside.invalid/v1']},
+  });
+  assert.equal(forged.status, 400);
+  assert.match((await forged.json()).error, /白名单|局域网地址/);
+
+  // Session-only update ignores comments and blank lines without writing disk.
+  const sessionOnly = await a.ok('ai-allowlist', {text: '# school comment\n\n' + customLoopbackUrl + '/\n'});
+  assert.equal(sessionOnly.custom, true);
+  assert.deepEqual(sessionOnly.allowedBaseUrls, [customLoopbackUrl]);
+  assert.deepEqual(await readdir(localAppData), []);
+
+  // Invalid allowlist entry is rejected cleanly.
+  assert.equal((await a.api('ai-allowlist', {text: 'https://*.fudan.edu.cn/v1'})).status, 400);
+
+  // Save persistently and reload in a fresh GUI instance.
+  await a.ok('ai-allowlist', {text: customLoopbackUrl, saveLocal: true});
+  const written = JSON.parse(await readFile(savedFile, 'utf8'));
+  assert.deepEqual(written, {version: 1, allowedBaseUrls: [customLoopbackUrl]});
+
+  const b = await gui(t, {localAppData});
+  const loaded = await (await getAllowlist(b)).json();
+  assert.equal(loaded.custom, true);
+  assert.deepEqual(loaded.allowedBaseUrls, [customLoopbackUrl]);
+  assert.deepEqual(await b.ok('models', {ai: {baseUrl: customLoopbackUrl}}), {models: ['school-model']});
+  assert.deepEqual(requests, ['/school/v1/models']);
+
+  // Hand-edited plain JSON array format is also supported.
+  await writeFile(savedFile, JSON.stringify(['https://console.cfff.fudan.edu.cn/token/v1']));
+  const c = await gui(t, {localAppData});
+  assert.deepEqual((await (await getAllowlist(c)).json()).allowedBaseUrls, ['https://console.cfff.fudan.edu.cn/token/v1']);
+
+  // Corrupted file reports clear error, and reset+saveLocal recovers cleanly.
+  await writeFile(savedFile, '{not valid json');
+  const d = await gui(t, {localAppData});
+  const broken = await getAllowlist(d);
+  assert.equal(broken.status, 400);
+  assert.match((await broken.json()).error, /ai-allowlist\.json/);
+  const recovered = await d.ok('ai-allowlist', {reset: true, saveLocal: true});
+  assert.equal(recovered.custom, false);
+  assert.deepEqual(recovered.allowedBaseUrls, initial.defaultAllowedBaseUrls);
+  await assert.rejects(readFile(savedFile), {code: 'ENOENT'});
+
+  // Route is logged without leaking allowlist URLs.
+  const logs = await (await fetch(d.origin + '/api/logs?scope=all', {headers: d.headers})).json();
+  assert.match(logs.content, /\/api\/ai-allowlist/);
+  assert.doesNotMatch(logs.content, /console\.cfff\.fudan\.edu\.cn/);
 });
