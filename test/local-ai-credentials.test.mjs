@@ -31,7 +31,7 @@ test('DPAPI writes only its output envelope to disk and passes Unicode via Base6
   const fakeCipher = Buffer.from('fixture-cipher-bytes').toString('base64');
   const calls = [];
   let plaintext;
-  const store = createCredentialStore({filePath, provider: async request => {
+  const store = createCredentialStore({platform:'win32', filePath, provider: async request => {
     calls.push(request);
     if (request.mode === 'encrypt') {
       plaintext = request.stdin;
@@ -75,16 +75,16 @@ test('DPAPI failures preserve a previous save and ignore reflected provider erro
   await writeFile(filePath, first);
   const secret = {account: 'fixture', password: 'fixture-secret'};
   const provider = () => { throw new Error(secret.password); };
-  const store = createCredentialStore({filePath, provider});
+  const store = createCredentialStore({platform:'win32', filePath, provider});
   await assert.rejects(store.save(secret), error => !error.message.includes(secret.password));
   assert.equal(await readFile(filePath, 'utf8'), first);
   await assert.rejects(store.load(), error => !error.message.includes(secret.password));
-  const invalid = createCredentialStore({filePath, provider: () => 'invalid base64!'});
+  const invalid = createCredentialStore({platform:'win32', filePath, provider: () => 'invalid base64!'});
   await assert.rejects(invalid.save(secret), /Windows/);
   assert.deepEqual(await readdir(dir), ['credentials.dpapi.json']);
   await writeFile(filePath, '{"version":1,"encrypted":"#"}');
   const mock = t.mock.fn();
-  await assert.rejects(createCredentialStore({filePath, provider: mock}).load(), /Windows/);
+  await assert.rejects(createCredentialStore({platform:'win32', filePath, provider: mock}).load(), /Windows/);
   assert.equal(mock.mock.callCount(), 0);
 });
 

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import path from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, mkdtemp, open, readFile, rename, rm, rmdir, unlink, utimes, writeFile } from 'node:fs/promises';
@@ -113,8 +114,8 @@ function targetOptions(target) {
 }
 
 export async function startGuiServer({
-  workRoot = fileURLToPath(new URL('..', import.meta.url)), store, aiFactory = createLocalAiAssistant,
-  localAppData = process.env.LOCALAPPDATA,
+  workRoot = process.platform === 'darwin' ? tmpdir() : fileURLToPath(new URL('..', import.meta.url)), store, aiFactory = createLocalAiAssistant,
+  localAppData = process.platform === 'darwin' ? path.join(homedir(), 'Library', 'Application Support') : process.env.LOCALAPPDATA,
   sessionFactory = createAuthSession, publish = publishDocxHeadless, targets = listTargets, connection = {},
 } = {}) {
   const secret = randomBytes(32).toString('hex');
@@ -161,7 +162,7 @@ export async function startGuiServer({
   async function changeAllowlist(body) {
     if (body.reset === true) {
       if (body.saveLocal === true) {
-        if (!allowlistPath) deny('未配置本机 LOCALAPPDATA，无法保存本机白名单。');
+        if (!allowlistPath) deny('未找到本机用户配置目录，无法保存本机白名单。');
         await rm(allowlistPath, {force:true});
       }
       customAllowlist = null;
@@ -180,7 +181,7 @@ export async function startGuiServer({
     try { normalized = normalizeAllowedAiBaseUrls(entries); }
     catch (error) { deny(error instanceof AiError ? error.message : '白名单地址格式无效。'); }
     if (body.saveLocal === true) {
-      if (!allowlistPath) deny('未配置本机 LOCALAPPDATA，无法保存本机白名单。');
+      if (!allowlistPath) deny('未找到本机用户配置目录，无法保存本机白名单。');
       await mkdir(path.dirname(allowlistPath), {recursive:true});
       const tmp = allowlistPath + '.' + randomUUID() + '.tmp';
       try {
@@ -211,7 +212,7 @@ export async function startGuiServer({
     const value = body.reset === true ? null : body.rules;
     if (body.reset !== true && (typeof value !== 'string' || !value.trim() || value.length > 65536)) deny('规范必须为 1 至 65536 字的文本。');
     if (body.saveLocal === true) {
-      if (!overridePath) deny('未配置本机 LOCALAPPDATA，无法保存本机规范。');
+      if (!overridePath) deny('未找到本机用户配置目录，无法保存本机规范。');
       if (value === null) await rm(overridePath, {force:true});
       else {
         await mkdir(path.dirname(overridePath), {recursive:true});
@@ -675,7 +676,7 @@ export async function startGuiServer({
     } catch (error) {
       const fallback = route === '/api/publish' || route === '/api/mfa'
         ? publishFailure(error)
-        : route.startsWith('/api/credentials/') ? '无法访问当前 Windows 用户的加密凭据。'
+        : route.startsWith('/api/credentials/') ? '无法访问当前用户的系统凭据。'
         : ['/api/models', '/api/organize'].includes(route) ? 'AI 请求失败，请检查允许的服务地址、API Key、模型设置和返回格式。' : '本机操作失败。';
       const status = error instanceof AuthError ? 401 : error instanceof GuiError ? error.status : 400;
       const rejected = status < 500 && (error instanceof GuiError || error instanceof AuthError);

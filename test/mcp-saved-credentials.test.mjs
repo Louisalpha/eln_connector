@@ -49,7 +49,7 @@ test('MCP uses the default DPAPI store, writes back the MFA key, and suppresses 
     assert.equal(stdin, cipher);
     return plaintext;
   };
-  const store = createCredentialStore({provider});
+  const store = createCredentialStore({platform:'win32', provider});
   const expectedFile = path.join(localData, 'InELNAssistant', 'credentials.dpapi.json');
   t.after(async () => {
     await store.clear();
@@ -62,7 +62,7 @@ test('MCP uses the default DPAPI store, writes back the MFA key, and suppresses 
   const deps = {
     createCredentialStore(options) {
       assert.deepEqual(options, {});
-      return createCredentialStore({...options, provider});
+      return createCredentialStore({platform:'win32', ...options, provider});
     },
     async listTargets(options) {
       assert.deepEqual(options.credentials, account);

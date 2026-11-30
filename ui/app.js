@@ -519,7 +519,7 @@ $('saveCred').onclick = run(async () => {
   testedConnection = false;
   $('account').value = $('password').value = '';
   resetTargets();
-  message('凭据已由当前 Windows 用户加密保存。');
+  message('凭据已由当前系统用户加密保存。');
 });
 $('clearCred').onclick = run(async () => {
   credentialStatus((await request('credentials/clear')).saved);
