@@ -120,7 +120,7 @@ test('credential store success and failure log only operation results and timing
   const {hooks,logger,privateValues} = capture();
   const root = await mkdtemp(path.join(testDir,'.runtime-credentials-'));
   const filePath = path.join(root,'fictional.dpapi');
-  const store = createCredentialStore({filePath,...hooks,provider:({stdin}) => stdin});
+  const store = createCredentialStore({platform:'win32', filePath,...hooks,provider:({stdin}) => stdin});
   t.after(async () => { await store.clear(); await rmdir(root); });
   await store.save(credentials);
   assert.deepEqual(await store.load(),credentials);

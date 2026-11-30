@@ -1,5 +1,7 @@
 # 鹰谷实验记录助手
 
+**macOS** 用户可[下载 Mac 版 ZIP](downloads/InELN-macOS.zip?raw=1)，解压后双击 `Start-InELN.command` 启动。需要 Node.js 24。详见 [Mac 使用说明](docs/macOS.md)。
+
 把你手头零散的实验流水账、Word 草稿、或者以前导出修改过的 PDF，在本机整理成**鹰谷 InELN** 需要的标准格式（**六列材料表 + 带三线表的实验步骤 + 带结果配图的实验结果**），当面预览核对满意后，一键传进鹰谷草稿箱。
 
 > [!IMPORTANT]

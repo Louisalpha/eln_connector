@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { emitLog } from './runtime-logger.mjs';
 
 const maxPayload = 128 * 1024;
@@ -12,7 +13,7 @@ const commonScript = [
   '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser',
 ];
 
-function runPowerShell({ command, args, stdin }) {
+function runHelper({ command, args, stdin }) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
@@ -21,7 +22,7 @@ function runPowerShell({ command, args, stdin }) {
     const timer = setTimeout(() => child.kill(), 30000);
     function fail() {
       clearTimeout(timer);
-      reject(new Error('Windows 凭据保护操作失败。'));
+      reject(new Error('系统凭据保护操作失败。'));
     }
     child.once('error', fail);
     child.stdin.once('error', () => { child.kill(); fail(); });
@@ -76,14 +77,41 @@ export function defaultCredentialPath() {
   return path.join(process.env.LOCALAPPDATA, 'InELNAssistant', 'credentials.dpapi.json');
 }
 
-// A provider receives only the static command and Base64 stdin, and returns Base64 stdout.
-export function createCredentialStore({ filePath = defaultCredentialPath(), provider = runPowerShell, onLog, rememberSecret } = {}) {
+// Keep each optional CLI store separate, just as separate DPAPI files are on Windows.
+function macKeychain(filePath, provider, protectedCredentials) {
+  const service = 'com.integle.eln-connector' + (filePath
+    ? '.' + createHash('sha256').update(path.resolve(filePath)).digest('hex') : '');
+  const helper = fileURLToPath(new URL('../launcher/keychain.js', import.meta.url));
+  const invoke = async (mode, value) => {
+    const input = value ? Buffer.from(JSON.stringify(protectedCredentials(value)), 'utf8') : null;
+    try {
+      if (input && input.length > maxPayload * 0.75) throw new Error();
+      return (await provider({command:'/usr/bin/osascript', args:['-l','JavaScript',helper,mode,service],
+        stdin:input?.toString('base64') ?? ''})).trim();
+    } finally { input?.fill(0); }
+  };
+  return {
+    async has() { return await invoke('has') === 'present'; },
+    async load() {
+      const result = await invoke('load');
+      if (result === 'missing') return null;
+      const bytes = Buffer.from(base64(result), 'base64');
+      try { return protectedCredentials(JSON.parse(bytes.toString('utf8'))); }
+      finally { bytes.fill(0); }
+    },
+    async save(value) { await invoke('save', value); },
+    async clear() { await invoke('clear'); },
+  };
+}
+
+export function createCredentialStore({ filePath, platform = process.platform, provider = runHelper, onLog, rememberSecret } = {}) {
   function protectedCredentials(value) {
     const checked = credentials(value);
     for (const field of Object.values(checked)) rememberSecret?.(field);
     return checked;
   }
-  const store = {
+  if (platform !== 'darwin') filePath ??= defaultCredentialPath();
+  const store = platform === 'darwin' ? macKeychain(filePath, provider, protectedCredentials) : {
     async has() {
       try { await access(filePath); return true; }
       catch (error) { if (error.code === 'ENOENT') return false; throw error; }

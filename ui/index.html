@@ -52,15 +52,15 @@
             <div class="inline"><label>模型<input id="aiModel" type="text" list="modelList"><datalist id="modelList"></datalist></label><button id="models">读取模型</button></div>
           </div>
           <details id="allowlistPanel"><summary>允许的学校 / 机构 AI 地址白名单</summary>
-            <p class="hint">除本机与局域网私网外，仅允许访问下方白名单中的接口地址（每行一条，支持 # 注释；未列入的公网 API 会被拦截）。勾选保存到本机后写入 %LOCALAPPDATA%\InELNAssistant\ai-allowlist.json，也可直接编辑该文件。</p>
+            <p class="hint">除本机与局域网私网外，仅允许访问下方白名单中的接口地址（每行一条，支持 # 注释；未列入的公网 API 会被拦截）。勾选保存到本机后写入 用户配置目录下的 ai-allowlist.json，也可直接编辑该文件。</p>
             <label>白名单地址（每行一条）<textarea id="aiAllowlist" rows="4" disabled></textarea></label>
-            <label class="check"><input type="checkbox" id="saveAllowlistLocal">同时保存为当前 Windows 用户的本机白名单</label>
+            <label class="check"><input type="checkbox" id="saveAllowlistLocal">同时保存为当前系统用户的本机白名单</label>
             <div class="actions left"><button type="button" id="saveAllowlist" disabled>应用白名单</button><button type="button" id="resetAllowlist">恢复默认白名单</button></div>
             <p id="allowlistStatus" role="status"></p>
           </details>
           <details id="rulesPanel"><summary>内置 AI 整理规范（agent.md）</summary>
             <label>整理规范<textarea id="agentRules" rows="12" disabled></textarea></label>
-            <label class="check"><input type="checkbox" id="saveRulesLocal">同时保存为当前 Windows 用户的本地偏好</label>
+            <label class="check"><input type="checkbox" id="saveRulesLocal">同时保存为当前系统用户的本地偏好</label>
             <div class="actions left"><button id="saveRules" disabled>应用规则</button><button id="resetRules">恢复内置规则</button></div>
             <p id="rulesStatus" role="status"></p>
           </details>
@@ -113,7 +113,7 @@
       <section id="step3" hidden>
         <h1>上传草稿</h1><p class="lede">首次登录可能需要邮箱验证码。</p>
         <div class="card"><div class="section-head"><h2>鹰谷账号</h2><span id="credState" role="status"></span></div>
-          <p class="hint">独立桌面窗口与系统浏览器相互隔离，请直接在此输入或保存鹰谷账号密码，可先点“测试登录连接”确认连通。</p>
+          <p class="hint">本机工作台需要单独登录鹰谷，请直接在此输入或保存鹰谷账号密码，可先点“测试登录连接”确认连通。</p>
           <label>账号<input id="account" autocomplete="off" placeholder="使用已保存凭据时留空"></label>
           <label>密码<input id="password" type="password" autocomplete="off"></label>
           <div class="actions left"><button id="saveCred">加密保存到本机</button><button id="clearCred">清除已保存凭据</button></div>
