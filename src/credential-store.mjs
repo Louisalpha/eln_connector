@@ -13,12 +13,22 @@ const commonScript = [
   '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser',
 ];
 
+export class KeychainAccessError extends Error {}
+const keychainErrors = new Map([
+  [-128, '已取消钥匙串授权。请重试，并在系统提示时允许访问。'],
+  [-25293, '钥匙串未授权。请解锁“登录”钥匙串，然后重试。'],
+  [-25308, '钥匙串需要交互。请在 Mac 图形桌面打开助手，解锁“登录”钥匙串后重试。'],
+  [100001, 'macOS 拒绝访问钥匙串。请用当前用户在 Finder 中打开 Start-InELN.command 后重试。'],
+]);
+
 function runHelper({ command, args, stdin }) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
     });
-    let output = '';
+    let output = '', diagnostic = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-1024); });
     const timer = setTimeout(() => child.kill(), 30000);
     function fail() {
       clearTimeout(timer);
@@ -34,7 +44,12 @@ function runHelper({ command, args, stdin }) {
     child.once('close', code => {
       clearTimeout(timer);
       if (code === 0) resolve(output);
-      else fail();
+      else {
+        const status = /Keychain OSStatus (-?\d+)/.exec(diagnostic);
+        const message = command === '/usr/bin/osascript' && status && keychainErrors.get(Number(status[1]));
+        if (message) reject(new KeychainAccessError(message));
+        else fail();
+      }
     });
     child.stdin.end(stdin, 'ascii');
   });
@@ -104,9 +119,23 @@ function macKeychain(filePath, provider, protectedCredentials) {
   };
 }
 
-export function createCredentialStore({ filePath, platform = process.platform, provider = runHelper, onLog, rememberSecret } = {}) {
+export function createCredentialStore(options = {}) {
+  return createProtectedStore(options, credentials);
+}
+
+export function createAiSettingsStore(options) {
+  return createProtectedStore(options, value => {
+    if (!value || !['baseUrl','apiKey','model'].every(key => typeof value[key] === 'string') ||
+        value.baseUrl.length > 2048 || value.model.length > 512 || value.apiKey.length > 8192) {
+      throw new Error('AI 设置格式无效。');
+    }
+    return {baseUrl:value.baseUrl.trim(), apiKey:value.apiKey, model:value.model.trim()};
+  });
+}
+
+function createProtectedStore({filePath, platform = process.platform, provider = runHelper, onLog, rememberSecret}, validate) {
   function protectedCredentials(value) {
-    const checked = credentials(value);
+    const checked = validate(value);
     for (const field of Object.values(checked)) rememberSecret?.(field);
     return checked;
   }

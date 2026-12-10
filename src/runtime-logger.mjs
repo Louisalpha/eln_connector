@@ -22,7 +22,7 @@ const redacted = '[REDACTED]';
 const homePath = /(?:\b[A-Z]:[\\/]Users[\\/]|\/(?:Users|home)\/)[^\\/\s]+/i;
 const levels = new Set(['info','warn','error']);
 const routes = new Set([
-  ...('workbench logs import import-text template template/clear attachment attachment/remove agent-rules ai-allowlist ' +
+  ...('workbench logs import import-text template template/clear attachment attachment/remove agent-rules ai-allowlist ai-settings ' +
       'credentials/status credentials/save credentials/clear models organize organize-stream organize/cancel ' +
       'ai/chat-stream publish blocks/move bundle/undo auth/test mfa mfa/resend').split(' ').map(s => '/api/'+s),
   ...('unknown site/is-login experiment/view-exp experiment/reload-module experiment/add-module ' +

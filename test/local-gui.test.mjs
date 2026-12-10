@@ -765,3 +765,30 @@ test('AI allowlist enforces token auth, persists per-user JSON, recovers from br
   assert.match(logs.content, /\/api\/ai-allowlist/);
   assert.doesNotMatch(logs.content, /console\.cfff\.fudan\.edu\.cn/);
 });
+
+test('AI preferences survive relaunch, bind the secret to its URL and clear independently of ELN login', async t => {
+  const aiSettingsStore = fakeStore();
+  const ai = {baseUrl:'http://localhost:8000/v1', model:'fixture', apiKey:'fixture-only-key'};
+  const first = await gui(t, {aiSettingsStore});
+  const visible = {baseUrl:ai.baseUrl, model:ai.model, hasKey:true};
+  assert.deepEqual(await first.ok('ai-settings',ai),visible);
+  const seen = [];
+  const second = await gui(t, {aiSettingsStore, aiFactory:config => {
+    seen.push(config);
+    return {listModels:async () => ['fixture']};
+  }});
+  const endpoint = second.origin+'/api/ai-settings';
+  assert.equal((await fetch(endpoint)).status,403);
+  assert.deepEqual(await (await fetch(endpoint,{headers:second.headers})).json(),visible);
+  await second.ok('models',{ai:{...visible, useSavedKey:true}});
+  assert.equal(seen[0].apiKey,ai.apiKey);
+  const other = await second.api('models',{ai:{...visible, baseUrl:'http://localhost:9000/v1', useSavedKey:true}});
+  assert.equal(other.status,400);
+  assert.equal(seen.length,1);
+  await second.ok('credentials/save',credentials);
+  assert.equal((await second.ok('ai-settings',{clear:true})).hasKey,false);
+  assert.deepEqual(await second.store.load(),credentials);
+  assert.equal(await aiSettingsStore.load(),null);
+  const logs = await (await fetch(second.origin+'/api/logs',{headers:second.headers})).json();
+  assert.ok(!logs.content.includes(ai.apiKey));
+});

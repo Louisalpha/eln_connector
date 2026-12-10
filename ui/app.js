@@ -82,7 +82,7 @@ function run(callback, status = '') {
     working = true;
     $('targetType').disabled = true;
     message(status);
-    try { await ready; await callback(event); }
+    try { await ready; await pendingPreferences; await callback(event); }
     catch (error) { message(error.message || '操作失败。', true); }
     finally { working = false; $('targetType').disabled = false; }
   };
@@ -219,9 +219,46 @@ function renderBlockList() {
 }
 $('findBlock').oninput = renderBlockList;
 function mode() { return document.querySelector('[name=mode]:checked').value; }
+let savedAi = {baseUrl:'', model:'', hasKey:false};
+let pendingPreferences = Promise.resolve();
+let typedKeyAddress = '';
+const aiFields = ['aiBase', 'aiKey', 'aiModel'];
+function keyForAddress() {
+  return savedAi.hasKey && savedAi.baseUrl === $('aiBase').value.trim();
+}
+$('aiKey').oninput = () => { typedKeyAddress = $('aiBase').value.trim(); };
+function showSavedKey() {
+  $('aiKey').placeholder = keyForAddress() ? '已保存，留空继续使用' : '';
+}
+async function savePreferences() {
+  const {baseUrl, apiKey, model, useSavedKey} = aiConfig();
+  if (!apiKey && baseUrl === savedAi.baseUrl && model === savedAi.model) return;
+  const saved = await request('ai-settings', {baseUrl, apiKey, model, useSavedKey});
+  savedAi = saved;
+  if ($('aiKey').value === apiKey && $('aiBase').value.trim() === baseUrl) $('aiKey').value = '';
+  showSavedKey();
+  $('aiSettingsState').textContent = 'AI 设置已保存到本机。';
+}
+function queuePreferences() {
+  pendingPreferences = pendingPreferences.then(savePreferences).catch(error => {
+    $('aiSettingsState').textContent = '设置尚未保存。' + error.message;
+  });
+  return pendingPreferences;
+}
+for (const id of aiFields) $(id).onchange = queuePreferences;
+$('aiBase').oninput = () => {
+  if (typedKeyAddress && typedKeyAddress !== $('aiBase').value.trim()) $('aiKey').value = '';
+  showSavedKey();
+};
+$('clearAiSettings').onclick = run(async () => {
+  savedAi = await request('ai-settings', {clear:true});
+  for (const id of aiFields) $(id).value = '';
+  showSavedKey();
+  $('aiSettingsState').textContent = '已清除本机 AI 设置。';
+});
 function aiConfig() {
   return { enabled: mode() !== 'template',
-    baseUrl: $('aiBase').value.trim(), apiKey: $('aiKey').value, model: $('aiModel').value.trim() };
+    baseUrl: $('aiBase').value.trim(), apiKey: $('aiKey').value, useSavedKey:keyForAddress(), model: $('aiModel').value.trim() };
 }
 function currentEdits() {
   return {title:$('title').value, keywords:$('keywords').value,
@@ -392,7 +429,10 @@ document.querySelectorAll('[name=mode]').forEach(input => { input.onchange = () 
 $('models').onclick = run(async () => {
   const { models } = await request('models', { ai: aiConfig() });
   $('modelList').replaceChildren(...models.map(id => new Option(id, id)));
-  if (!$('aiModel').value && models.length) $('aiModel').value = models[0];
+  if (!$('aiModel').value && models.length) {
+    $('aiModel').value = models[0];
+    await queuePreferences();
+  }
   message('可选模型 ' + models.length + ' 个。');
 }, '正在读取 AI 模型列表…');
 async function importSource(useText) {
@@ -641,7 +681,16 @@ async function refreshWorkbench(preserveEdits = false) {
   previewSynchronized = true;
 }
 async function initialize() {
-  try { credentialStatus((await request('credentials/status')).saved); } catch { credentialStatus(false); }
+  try {
+    savedAi = await request('ai-settings', null, null, 'GET');
+    $('aiBase').value = savedAi.baseUrl;
+    $('aiModel').value = savedAi.model;
+    showSavedKey();
+    $('aiSettingsState').textContent = '地址、Key 和模型在填完并离开输入框后自动保存。';
+  } catch (error) { $('aiSettingsState').textContent = '未能读取本机 AI 设置。' + error.message; }
+  finally { for (const id of aiFields) $(id).disabled = false; }
+  try { credentialStatus((await request('credentials/status')).saved); }
+  catch (error) { $('credState').textContent = error.message; }
   try {
     const state = await request('workbench', null, null, 'GET');
     displayTemplate(state.template);

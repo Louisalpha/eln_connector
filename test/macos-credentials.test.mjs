@@ -32,3 +32,9 @@ test('Mac credential operations scope each store and pass credentials only on st
   await store.clear();
   assert.equal(await store.has(), false);
 });
+
+test('native Mac keychain accepts the query for a missing service', {skip:process.platform !== 'darwin'}, async () => {
+  const store = createCredentialStore({filePath:'/tmp/fixture-' + crypto.randomUUID()});
+  assert.equal(await store.has(), false);
+  assert.equal(await store.load(), null);
+});

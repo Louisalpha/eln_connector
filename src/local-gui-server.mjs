@@ -12,7 +12,7 @@ import { once } from 'node:events';
 import { compileDocxBuffer } from './docx-record-compiler.mjs';
 import { compilePdfBuffer, compileTextBuffer } from './pdf-record-compiler.mjs';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
-import { createCredentialStore } from './credential-store.mjs';
+import { createAiSettingsStore, createCredentialStore, KeychainAccessError } from './credential-store.mjs';
 import { AiError, createLocalAiAssistant, DEFAULT_ALLOWED_AI_BASE_URLS, normalizeAllowedAiBaseUrls } from './local-ai-assistant.mjs';
 import { AuthError, createAuthSession } from './ineln-auth.mjs';
 import { createInElnClient } from './ineln-protocol.mjs';
@@ -114,7 +114,7 @@ function targetOptions(target) {
 }
 
 export async function startGuiServer({
-  workRoot = process.platform === 'darwin' ? tmpdir() : fileURLToPath(new URL('..', import.meta.url)), store, aiFactory = createLocalAiAssistant,
+  workRoot = process.platform === 'darwin' ? tmpdir() : fileURLToPath(new URL('..', import.meta.url)), store, aiSettingsStore, aiFactory = createLocalAiAssistant,
   localAppData = process.platform === 'darwin' ? path.join(homedir(), 'Library', 'Application Support') : process.env.LOCALAPPDATA,
   sessionFactory = createAuthSession, publish = publishDocxHeadless, targets = listTargets, connection = {},
 } = {}) {
@@ -127,9 +127,13 @@ export async function startGuiServer({
   connection = {...connection, ...hooks};
   let origin, directory, current, selection, pending, testedConnection, aiController, busy = false;
   let aiFinished;
+  let pendingSettings = Promise.resolve();
   let template = null, customRules, rulesLoaded, customAllowlist = null, allowlistLoaded;
   const overridePath = localAppData && path.join(localAppData, 'InELNAssistant', 'agent-override.md');
   const allowlistPath = localAppData && path.join(localAppData, 'InELNAssistant', 'ai-allowlist.json');
+  if (!aiSettingsStore && localAppData) {
+    aiSettingsStore = createAiSettingsStore({...hooks, filePath:path.join(localAppData, 'InELNAssistant', 'ai-settings.dpapi.json')});
+  }
   const defaultRules = await readFile(defaultRulesFile, 'utf8');
   const attachments = new Map();
   const staged = new Set();
@@ -193,10 +197,31 @@ export async function startGuiServer({
     allowlistLoaded = Promise.resolve();
     return allowlistState();
   }
+  const publicSettings = saved => ({baseUrl:saved?.baseUrl ?? '', model:saved?.model ?? '', hasKey:Boolean(saved?.apiKey)});
+  async function aiPreferences(body) {
+    if (!aiSettingsStore) deny('未找到当前用户的本机设置目录。');
+    if (body.clear === true) {
+      await aiSettingsStore.clear();
+      return publicSettings(null);
+    }
+    if (!['baseUrl','model','apiKey'].every(key => typeof body[key] === 'string')) deny('AI 设置格式无效。');
+    const baseUrl = body.baseUrl.trim();
+    const apiKey = await resolveAiKey({...body, baseUrl});
+    const saved = {baseUrl, model:body.model.trim(), apiKey};
+    await aiSettingsStore.save(saved);
+    return publicSettings(saved);
+  }
+  async function resolveAiKey(config) {
+    if (config?.apiKey || !config?.useSavedKey) return config?.apiKey ?? '';
+    const saved = await aiSettingsStore?.load();
+    if (!saved?.apiKey || saved.baseUrl !== config.baseUrl) deny('此 API 地址没有匹配的已保存 Key，请重新输入。');
+    return saved.apiKey;
+  }
   async function assistantFor(config) {
     const { allowedBaseUrls } = await allowlistState();
-    logger.rememberSecret(config?.apiKey);
-    return aiFactory({...config, allowedBaseUrls, ...hooks});
+    const apiKey = await resolveAiKey(config);
+    logger.rememberSecret(apiKey);
+    return aiFactory({...config, apiKey, allowedBaseUrls, ...hooks});
   }
   async function rulesState() {
     if (!rulesLoaded) rulesLoaded = (async () => {
@@ -643,8 +668,9 @@ export async function startGuiServer({
         return res.end(source);
       }
       if (!url.pathname.startsWith('/api/')) deny('请求路径无效。', 404);
-      if (req.method === 'GET' && ['/api/agent-rules','/api/ai-allowlist','/api/workbench','/api/logs'].includes(url.pathname)) {
+      if (req.method === 'GET' && ['/api/agent-rules','/api/ai-allowlist','/api/ai-settings','/api/workbench','/api/logs'].includes(url.pathname)) {
         if (!sameToken(req.headers['x-local-token'], expected)) deny('本机令牌无效。',403);
+        if (url.pathname === '/api/ai-settings') return json(200, publicSettings(await aiSettingsStore?.load()));
         if (url.pathname === '/api/logs') {
           const scope = url.searchParams.get('scope') ?? 'all';
           if (!['all','warn'].includes(scope) || url.searchParams.size > (url.searchParams.has('scope') ? 1 : 0))
@@ -659,6 +685,12 @@ export async function startGuiServer({
       }
       if (req.method !== 'POST') deny('请求方法无效。', 405);
       if (req.headers.origin !== origin || !sameToken(req.headers['x-local-token'], expected)) deny('本机令牌或请求来源无效。', 403);
+      if (url.pathname === '/api/ai-settings') {
+        const body = await jsonBody(req);
+        const saving = pendingSettings.then(() => aiPreferences(body));
+        pendingSettings = saving.catch(() => {});
+        return json(200, await saving);
+      }
       if (url.pathname === '/api/organize/cancel') {
         // Capture the job before reading the request, so a late cancellation cannot abort its successor.
         const active = aiController;
@@ -676,13 +708,14 @@ export async function startGuiServer({
     } catch (error) {
       const fallback = route === '/api/publish' || route === '/api/mfa'
         ? publishFailure(error)
+        : route === '/api/ai-settings' ? '无法读写本机 AI 设置，请检查系统凭据权限。'
         : route.startsWith('/api/credentials/') ? '无法访问当前用户的系统凭据。'
         : ['/api/models', '/api/organize'].includes(route) ? 'AI 请求失败，请检查允许的服务地址、API Key、模型设置和返回格式。' : '本机操作失败。';
       const status = error instanceof AuthError ? 401 : error instanceof GuiError ? error.status : 400;
       const rejected = status < 500 && (error instanceof GuiError || error instanceof AuthError);
       logRequest(rejected ? 'warn' : 'error',rejected ? 'gui.reject' : 'gui.failure',status);
       if (!res.headersSent && !res.destroyed) json(status,
-        {error:error instanceof GuiError || error instanceof AuthError || error instanceof AiError ? error.message : fallback});
+        {error:error instanceof GuiError || error instanceof AuthError || error instanceof AiError || error instanceof KeychainAccessError ? error.message : fallback});
     }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
