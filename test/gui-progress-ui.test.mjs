@@ -84,7 +84,7 @@ function elementTree(node) {
   for (const child of node.children) if (typeof child === 'object') element.append(elementTree(child));
   return element;
 }
-function workspace(mockFetch, state = {current:false}) {
+function workspace(mockFetch, state = {current:false}, aiSettings = {baseUrl:'', model:'', hasKey:false}) {
   const document = elementTree(parseHtml(page));
   document.body = document.querySelector('body');
   const downloads = [], blobs = new Map(), revoked = [];
@@ -120,6 +120,7 @@ function workspace(mockFetch, state = {current:false}) {
     assert.equal(options.headers['X-Local-Token'], 'synthetic-local-token');
     const body = options.headers['Content-Type'] ? JSON.parse(options.body) : undefined;
     calls.push({url, body, method:options.method});
+    if (url === '/api/ai-settings' && options.method === 'GET') return Response.json(aiSettings);
     if (url === '/api/credentials/status') return Response.json({saved:false});
     if (url === '/api/workbench') return typeof state === 'function' ? state(options) : Response.json(state);
     return mockFetch(url, body, options);
@@ -188,6 +189,7 @@ test('workbench renders each NDJSON batch while allowing manual edits, stop and 
     if (url === '/api/organize/cancel') { done({type:'cancelled'}); return Response.json({cancelled:true}); }
     assert.fail('unexpected API call: ' + url);
   });
+  await until(() => !get('aiBase').disabled);
   for (const mode of document.querySelectorAll('[name=mode]')) mode.checked = mode.value === 'ai';
   get('aiBase').value = 'http://fictional.local/v1';
   get('docx').files = [{name:'fictional.docx', lastModified:1}];
@@ -267,7 +269,7 @@ test('workbench connection test opens MFA, displays typed errors, resends and cl
   assert.equal(get('password').value, '');
   assert.match(get('message').textContent, /3 个记录本.*6 项/);
   assert.deepEqual(calls.map(call => call.url),
-    ['/api/credentials/status','/api/workbench','/api/auth/test','/api/mfa','/api/mfa/resend','/api/mfa']);
+    ['/api/ai-settings','/api/credentials/status','/api/workbench','/api/auth/test','/api/mfa','/api/mfa/resend','/api/mfa']);
 });
 
 const paperBundle = {
@@ -311,6 +313,7 @@ test('text input drives structured preview, cited scope-limited chat, block move
     }
     assert.fail('unexpected API call ' + url);
   });
+  await until(() => !get('aiBase').disabled);
   get('rawNotes').value = '折叠纸卡。末端齐平。';
   get('aiBase').value = 'http://fictional.local/v1';
   get('supplementalNotes').value = '以最后一句观察为准。';
@@ -495,8 +498,8 @@ test('AI allowlist panel lazy-loads on expand, saves updates and refreshes datal
     }
     assert.fail('unexpected API call ' + url);
   });
-  await until(() => calls.length >= 2);
-  assert.deepEqual(calls.map(c => c.url), ['/api/credentials/status', '/api/workbench']);
+  await until(() => calls.length >= 3);
+  assert.deepEqual(calls.map(c => c.url), ['/api/ai-settings','/api/credentials/status', '/api/workbench']);
   get('allowlistPanel').open = true;
   await get('allowlistPanel').ontoggle();
   assert.match(get('aiAllowlist').value, /console\.cfff\.fudan\.edu\.cn/);
@@ -509,4 +512,37 @@ test('AI allowlist panel lazy-loads on expand, saves updates and refreshes datal
   await get('resetAllowlist').onclick();
   assert.match(get('allowlistStatus').textContent, /默认白名单/);
   assert.deepEqual(get('aiBaseList').children.map(option => option.value), ['http://127.0.0.1:8000/v1', ...defaults]);
+});
+
+test('import page restores protected settings, autosaves edits, and forgets the key on address change', async () => {
+  const original = {baseUrl:'https://old.example/v1', model:'model-1', hasKey:true};
+  const writes = [];
+  const {get} = workspace(async (url, body) => {
+    assert.equal(url, '/api/ai-settings');
+    writes.push(body);
+    return Response.json(body.clear ? {baseUrl:'', model:'', hasKey:false} :
+      {baseUrl:body.baseUrl, model:body.model, hasKey:body.useSavedKey || !!body.apiKey});
+  }, undefined, original);
+  await until(() => !get('aiBase').disabled);
+  assert.equal(get('aiBase').value, original.baseUrl);
+  assert.equal(get('aiKey').value, '');
+  assert.match(get('aiKey').placeholder, /已保存/);
+  assert.equal(get('aiModel').value, original.model);
+  get('aiModel').input('model-2');
+  await get('aiModel').onchange();
+  assert.equal(writes[0].useSavedKey, true);
+  get('aiKey').input('fake-old-secret');
+  get('aiBase').input('https://new.example/v1');
+  await get('aiBase').onchange();
+  assert.equal(writes[1].useSavedKey, false);
+  assert.equal(writes[1].apiKey, '');
+  get('aiKey').input('fake-new-secret');
+  await get('aiKey').onchange();
+  assert.equal(writes[2].apiKey, 'fake-new-secret');
+  assert.equal(get('aiKey').value, '');
+  await get('clearAiSettings').click();
+  assert.equal(writes[3].clear, true);
+  assert.equal(get('aiBase').value, '');
+  assert.equal(get('aiModel').value, '');
+  assert.equal(get('aiKey').placeholder, '');
 });
