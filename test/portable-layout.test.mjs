@@ -48,13 +48,14 @@ test('portable build, Windows launcher and user guide agree on the UTF-8 executa
   assert.match(build, /Get-ChildItem -LiteralPath \$destination -Recurse -Force -File/);
 });
 
-test('Node packaging uses the same 21 project files and single-file cleanup as the Windows build', async () => {
+test('Node packaging uses the same project files and single-file cleanup as the Windows build', async () => {
   const [powershell, node] = await Promise.all(['ps1', 'mjs'].map(ext =>
     readFile(new URL('../scripts/build-portable-dist.' + ext, import.meta.url), 'utf8')));
   const sourceBlock = powershell.match(/^\$sources\s*=\s*@\(([\s\S]*?)^\)/m);
   assert.ok(sourceBlock, 'PowerShell package source list');
   const expected = Array.from(sourceBlock[1].matchAll(/'([^']+)'/g), match => match[1].replaceAll('\\', '/'));
-  assert.equal(new Set(expected).size, 21);
+  assert.equal(new Set(expected).size, 23);
+  assert.ok(PORTABLE_SOURCES.includes('src/record-sections.mjs'));
   assert.deepEqual(PORTABLE_SOURCES.map(file => file.replaceAll('\\', '/')).sort(), expected.sort());
   assert.ok(node.includes('鹰谷实验记录助手.exe'));
   assert.doesNotMatch(node, /\b(?:rm(?:Sync)?|rmdir)\s*\(/);

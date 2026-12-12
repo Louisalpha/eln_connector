@@ -693,17 +693,12 @@ function layout(items) {
   return lines;
 }
 const esc = value => String(value).replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-const sectionNames = /^(实验步骤|操作步骤|步骤|实验操作|方法|procedure|methods?|实验结果(?:与讨论|分析)?|结果(?:与讨论|分析)?|results?(?: and discussion)?|实验材料|材料与仪器|材料|试剂|materials?(?: and instruments?)?)\s*[:：]?\s*$/i;
+import { bySection, lineRole, renderSections, sectionHeading } from './record-sections.mjs';
 const resultLine = /^(?:实验)?结果(?:与讨论|分析)?[:：]|观察到|可见|测得|(?:洗脱峰|出峰)(?:位于|出现|为|在|[:：]|\s*\d)|(?:纯度|收率)(?:为|约|[:：]|\s*\d)|(?:SDS-PAGE|Western|电泳|蛋白浓度).*(?:显示|可见|测得|为|[:：]|\d)/i;
 const plannedLine = /(?:拟|准备|计划|用于|以便|待|将要|预计|预期)(?:进一步)?(?:观察|测|检测|确认|记录|分析)|观察(?:有无|是否)|(?:能否|是否)(?:观察到|可见|检测到)/;
-function chooseSection(heading) {
-  if (/结果|results?/i.test(heading)) return 'results';
-  if (/材料|试剂|material/i.test(heading)) return 'materials';
-  return 'procedure';
-}
 function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {}) {
   const metadata = {title:path.parse(fileName).name,keywords:'',researcher:'',startDate:'',endDate:''};
-  const materialsRows = [], output = {procedure:[],results:[]};
+  const materialsRows = [], output = bySection(()=>[]);
   const rowsByName = new Map();
   let section = 'procedure', last = section;
   const span = text => '<span style="font-family: Times New Roman, SimSun, serif;">' + esc(text) + '</span>';
@@ -724,15 +719,17 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
     line(line, headingLevel = 0) {
       line = line.trim();
       if (!line) return;
-      if (sectionNames.test(line)) {
-        section = chooseSection(line);
+      const label = sectionHeading(line), role = lineRole(line);
+      if (label && !label.inline) {
+        section = role;
         headingLevel ||= 3;
       }
       const inlineMaterial = /^(?:实验材料|材料与仪器|材料|试剂|materials?)\s*[:：]\s*(.+)/i.exec(line);
       if (inlineMaterial) {
         for (const value of inlineMaterial[1].split(/[、;；]/)) material([value.trim(),'','','','','']);
-      } else if (section === 'materials' && !headingLevel) material([line.replace(/^[-*•]\s*/,'').trim(),'','','','','']);
-      last = resultLine.test(line) && !plannedLine.test(line) ? 'results' : section === 'materials' ? 'procedure' : section;
+      } else if (!role && section === 'materials' && !headingLevel) material([line.replace(/^[-*•]\s*/,'').trim(),'','','','','']);
+      last = role || (section==='procedure' && resultLine.test(line) && !plannedLine.test(line) ? 'results' : section);
+      if (last === 'materials') last = 'procedure';
       const tag = headingLevel ? 'h'+Math.min(6,Math.max(2,headingLevel)) : 'p';
       output[last].push('<'+tag+'>'+span(line)+'</'+tag+'>');
     },
@@ -759,7 +756,7 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
       output[last].push('<p><img src="'+esc(src)+'" alt="'+esc(entry.fileName)+'" style="max-width:100%;height:auto" /></p>');
     },
     annotation(text) { output[last].push('<p>'+span(text)+'</p>'); },
-    finish() { return {metadata,materialsRows,procedureHtml:output.procedure.join('\n'),resultsHtml:output.results.join('\n'),media,auditNotes:[...notes]}; },
+    finish() { return {metadata,materialsRows,...renderSections(output),media,auditNotes:[...notes]}; },
   };
 }
 
@@ -785,7 +782,7 @@ function renderPage(page, rec) {
     const first = groups[0];
     // For a lone cell, require another aligned row below it to distinguish prose after the table.
     const next = entries[index+1]?.cells;
-    const inTable = entry.cells.length > 1 || (!sectionNames.test(line) && !resultLine.test(line) &&
+    const inTable = entry.cells.length > 1 || (!sectionHeading(line) && !resultLine.test(line) &&
       next?.length > 1 && next.every(cell => first?.some(header => Math.abs(cell.x-header.x) <= 8)));
     if (first && inTable && first.length > entry.cells.length && materialColumnIndices(first.map(c => c.text)).includes(0)) {
       // Empty PDF cells have no text run. Use the header coordinates to retain column identity.

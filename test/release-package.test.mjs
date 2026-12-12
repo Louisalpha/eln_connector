@@ -17,7 +17,7 @@ const folder = '鹰谷实验记录助手-便携版';
 const launcher = '鹰谷实验记录助手.exe';
 const batch = '启动鹰谷实验记录助手.bat';
 const portableFiles = [...PORTABLE_SOURCES, 'runtime/node.exe', launcher, batch];
-const releaseVersion = '1.0.2';
+const releaseVersion = '1.1.0';
 const zipName = '鹰谷实验记录助手-v' + releaseVersion + '-win-x64-便携版.zip';
 const checksumName = zipName + '.sha256';
 const notesName = 'RELEASE_NOTES-v' + releaseVersion + '.md';
@@ -201,8 +201,8 @@ function checkPublished(fixture,result) {
   const notes = readFileSync(notesPath,'utf8');
   for (const word of [zipName,digest,String(archive.length),launcher,'完整解压','双击']) assert.ok(notes.includes(word),word);
   const files = inspectZipBuffer(archive);
-  assert.equal(files.length,24);
-  assert.equal(result.entryCount,24);
+  assert.equal(files.length,portableFiles.length);
+  assert.equal(result.entryCount,portableFiles.length);
   assert.deepEqual(files.map(e=>e.name).sort(),portableFiles.map(name=>folder+'/'+name).sort());
   for (const entry of files) {
     assert.equal(entry.flags & 0x0800,0x0800);
@@ -213,7 +213,7 @@ function checkPublished(fixture,result) {
   }
 }
 
-test('fresh build and in-place rebuild replace the three release artifacts with verified 24-file archives', t=>{
+test('fresh build and in-place rebuild replace the three release artifacts with verified full archives', t=>{
   const f = buildFixture(t);
   const first = f.run();
   checkPublished(f,first);

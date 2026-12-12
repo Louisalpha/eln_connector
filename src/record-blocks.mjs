@@ -1,13 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { parseHtml, htmlElements, htmlText } from './ineln-view.mjs';
 import { renderTable } from './table-renderer.mjs';
+import { allBlocks, prefix, sections, sectionLabels, validBlockId as validId } from './record-sections.mjs';
 
-const sections = ['procedure', 'results'];
-const prefix = {procedure:'P', results:'R'};
 const escape = value => value.replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
 const font = "font-family: 'Times New Roman', 'SimSun', serif;";
 const span = s => '<span style="' + font + '">' + escape(s).replaceAll('\n', '<br>') + '</span>';
-const validId = id => typeof id === 'string' && /^[PR][1-9]\d{0,8}$/.test(id);
 const text = (s, fallback = '') => {
   if (s == null) return fallback;
   if (typeof s === 'string' || typeof s === 'number' && Number.isFinite(s)) return String(s);
@@ -30,7 +28,7 @@ function mapImageNodes(trees, media) {
     matches.set(img,path);
     uses.set(path,(uses.get(path) ?? 0)+1);
   }
-  // Reserve unambiguous references across both sections before allocating identical
+  // Reserve unambiguous references across sections before allocating identical
   // inline bytes in document order. A remote image URL itself never enters the AI input.
   for (const tree of trees) for (const img of htmlElements(tree,n=>n.tag==='img')) {
     const {src,alt} = img.attrs;
@@ -81,7 +79,9 @@ function readSection(html, tree, imagesByNode, raw, section) {
       const block = {kind:'table',caption:htmlElements(node,n=>n.tag==='caption').map(htmlText).join(' '),columns,rows:body,
         ...(cellFigures.length ? {cellFigures} : {})};
       blocks.push(block);
-      if (raw && (tableRows[0].attrs.class ?? '').split(/\s+/).includes('firstRow') &&
+      const formatted = (tableRows[0].attrs.class ?? '').split(/\s+/).includes('firstRow') ||
+        htmlElements(node,n=>['a','sup','sub'].includes(n.tag)).length>0;
+      if (raw && formatted &&
           images.every(img=>img.attrRanges.src && imagesByNode.has(img))) {
         // Preserve links in untouched cells. Inline image bytes still become manifest references.
         let start = node.start;
@@ -125,10 +125,20 @@ function readBundle(bundle, raw) {
     auditNotes:[...(bundle.auditNotes ?? [])]};
   const trees = Object.fromEntries(sections.map(section=>[section,parseHtml(bundle[section+'Html'] || '')]));
   const images = mapImageNodes(Object.values(trees),media);
+  const reserved = new Set(sections.flatMap(s=>bundle.recordBlockIds?.[s] ?? []).filter(validId));
+  const used = new Set();
   for (const section of sections) {
     const list = readSection(bundle[section+'Html'] || '',trees[section],images,raw,section);
     const stored = bundle.recordBlockIds?.[section];
-    list.forEach((b,i) => { b.id = validId(stored?.[i]) ? stored[i] : prefix[section] + (i+1); });
+    let next = 1;
+    list.forEach((b,i) => {
+      let id = stored?.[i];
+      if (!validId(id) || used.has(id)) {
+        do { id = prefix[section] + next++; } while (reserved.has(id) || used.has(id));
+      }
+      b.id = id;
+      used.add(id);
+    });
     doc[section+'Blocks'] = list;
   }
   return doc;
@@ -160,7 +170,7 @@ function measurements(doc) {
   }
   for (const v of Object.values(doc.metadata)) if (typeof v === 'string') add(v);
   doc.materialsRows.flat().forEach(v=>add(v));
-  for (const b of [...doc.procedureBlocks,...doc.resultsBlocks]) {
+  for (const b of allBlocks(doc)) {
     if (b.kind === 'table') [b.caption,...b.columns,...b.rows.flat()].forEach(v=>add(v));
     else if (b.kind === 'figure') add(b.caption);
     else add(b.text,true);
@@ -170,16 +180,19 @@ function measurements(doc) {
 
 export function blocksToBundle(doc, baseBundle) {
   const raw = new Map(), source = readBundle(baseBundle, raw);
-  const original = new Map([...source.procedureBlocks,...source.resultsBlocks].map(b=>[b.id,b]));
+  const original = new Map(allBlocks(source).map(b=>[b.id,b]));
   const used = new Set(), warnings = [];
-  const counts = {P:0,R:0,...baseBundle.recordBlockCounters};
+  const counts = Object.fromEntries(Object.values(prefix).map(p=>{
+    const n = baseBundle.recordBlockCounters?.[p];
+    return [p,Number.isSafeInteger(n) && n>=0 && n<999999999 ? n : 0];
+  }));
   for (const id of original.keys()) counts[id[0]] = Math.max(counts[id[0]],Number(id.slice(1)));
   const media = source.media;
   const allowed = new Set(media.map(m=>m.mediaPath));
   const originals = new Map(media.map(m => [m.mediaPath,[]]));
   for (const section of sections) for (const block of source[section+'Blocks']) {
     const figures = block.kind==='figure' ? [block] : block.cellFigures ?? [];
-    for (const f of figures) originals.get(f.mediaPath)?.push(f);
+    for (const f of figures) originals.get(f.mediaPath)?.push({...f,section});
   }
   const remaining = new Map([...originals].map(([path,figures])=>[path,[...figures]]));
   const seen = new Map();
@@ -207,8 +220,8 @@ export function blocksToBundle(doc, baseBundle) {
     return {...b,id};
   }
   for (const section of sections) {
-    const list = doc[section+'Blocks'];
-    if (!Array.isArray(list)) throw new Error('缺少步骤或结果区块列表。');
+    const list = doc[section+'Blocks'] ?? (['procedure','results'].includes(section) ? undefined : source[section+'Blocks']);
+    if (!Array.isArray(list)) throw new Error('缺少有效的正文区块列表。');
     result[section+'Blocks'] = list.flatMap(input=>{
       const b = canonical(input);
       if (b.kind === 'figure' && !allowedFigure(b,input.id)) return [];
@@ -224,16 +237,21 @@ export function blocksToBundle(doc, baseBundle) {
     const missing = remaining.get(m.mediaPath);
     if (!originals.get(m.mediaPath).length && !seen.has(m.mediaPath)) missing.push({mediaPath:m.mediaPath,alt:m.fileName || '',caption:''});
     for (const f of missing) {
-      result.resultsBlocks.push(assign(canonical({...f,kind:'figure'}),'results',f.id));
+      const section = f.section && !['procedure','results'].includes(f.section) ? f.section : 'results';
+      result[section+'Blocks'].push(assign(canonical({...f,kind:'figure'}),section,f.id));
       warnings.push('已自动保留原文档配图 '+m.mediaPath+'，请核对位置。');
     }
   }
   const before = new Map(baseBundle.recordSourceNumbers ?? measurements(source));
   const after = measurements(result);
-  for (const [a,b,label] of [[before,after,'原记录数值减少或遗漏'],[after,before,'出现原记录未记载或重复的数值']]) {
-    const differences = [...a.keys()].filter(n=>a.get(n)>(b.get(n)||0));
-    if (differences.length) warnings.push(label+'：'+differences.join('、')+'，请核对。');
-  }
+  const numericCheck = {
+    reduced:[...before.keys()].filter(n=>before.get(n)>(after.get(n)??0)),
+    novel:[...after.keys()].filter(n=>!before.has(n)),
+    repeated:[...after.keys()].filter(n=>before.has(n) && after.get(n)>before.get(n)),
+  };
+  if (numericCheck.reduced.length) warnings.push('原记录数值减少或遗漏：'+numericCheck.reduced.join('、')+'，请核对。');
+  if (numericCheck.novel.length) warnings.push('出现原记录未记载或重复的数值：'+numericCheck.novel.join('、')+'，原稿未找到这些数值。');
+  if (numericCheck.repeated.length) warnings.push('原有数字出现次数增加：'+numericCheck.repeated.join('、')+'，请核对标题、材料表和正文是否重复登记。');
   function img(f) { return '<img src="'+escape(f.mediaPath)+'" alt="'+escape(f.alt)+'" style="max-width:100%;height:auto" />'; }
   function render(b) {
     const prior = original.get(b.id);
@@ -263,13 +281,14 @@ export function blocksToBundle(doc, baseBundle) {
   }
   result.auditNotes = [...new Set([...result.auditNotes,...warnings])];
   bundle.auditNotes = result.auditNotes;
-  return {bundle,blocks:result,warnings:[...new Set(warnings)]};
+  return {bundle,blocks:result,warnings:[...new Set(warnings)],numericCheck};
 }
 
 const templateNotice = '仅作章节架构、风格与三线表排版参考，绝对禁止把本模板中的具体数值、蛋白名、批号或实验结论复制到当前记录';
 // Extract structural vocabulary only. Free text, sample names, table values and file names are not template evidence.
 const structureWords = /实验|材料|试剂|耗材|仪器|设备|准备|目的|操作|方法|步骤|阶段|样品|预处理|配制|制备|裂解|离心|过滤|纯化|亲和|凝胶过滤|离子交换|层析|上样|洗涤|洗脱|梯度|缓冲液|反应体系|结果|分析|讨论|验证|观察|检测|总结|记录|配方|名称|组分|浓度|体积|质量|时间|温度|流速|规格|货号|型号|厂家|批号|备注|\b(?:experimental|materials?|reagents?|instruments?|procedure|steps?|results?|discussion|analysis|purification|sample|preparation|buffer|reaction|components?|volume|concentration|stock|final|time|temperature|gradient|chromatography|elution|validation|notes?|method|description|amount|unit|remarks?)\b/gi;
-const structural = s => (s.match(structureWords) || []).join(' ').trim();
+const structural = s => s.match(/^(?:摘要|实验设计|设计|实验结论|参考文献|结论|原理|背景|abstract|experimental design|design|conclusion|purpose|objective|references)$/i)?.[0]
+  || (s.match(structureWords) || []).join(' ').trim();
 export function extractTemplateSummary(bundleOrText, fileName = '') {
   let lines;
   if (typeof bundleOrText === 'string') {
@@ -286,14 +305,15 @@ export function extractTemplateSummary(bundleOrText, fileName = '') {
         const columns = line.replace(/^三线表列头[:：]/,'').replace(/^\||\|$/g,'').split('|');
         lines.push('三线表列头：'+columns.map(v=>structural(v)||'自定义列').join(' | '));
       } else if (/^六列材料登记/.test(line)) lines.push('六列材料登记；材料类别：'+(structural(line.split('：').at(-1))||'实验材料'));
-      else if (['实验步骤组织：','实验结果组织：','配图与图注','叙述段落'].includes(line)) lines.push(line);
+      else if (['实验结果组织：','配图与图注','叙述段落',...Object.values(sectionLabels).map(label=>label+'组织：')].includes(line)) lines.push(line);
     }
   } else {
     const doc = bundleToBlocks(bundleOrText);
     lines = [];
     if (doc.materialsRows.length) lines.push('六列材料登记；材料类别：'+[...new Set(doc.materialsRows.map(r=>structural(r[0])||'实验材料'))].join('、'));
     for (const section of sections) {
-      lines.push(section==='procedure'?'实验步骤组织：':'实验结果组织：');
+      if (!doc[section+'Blocks'].length) continue;
+      lines.push((section==='results'?'实验结果':sectionLabels[section])+'组织：');
       for (const b of doc[section+'Blocks']) {
         if (b.kind==='heading') lines.push('#'.repeat(b.level)+' '+(structural(b.text)||'自定义章节'));
         if (b.kind==='table') lines.push('三线表列头：'+b.columns.map(v=>structural(v)||'自定义列').join(' | '));

@@ -15,8 +15,8 @@ export const PORTABLE_SOURCES = Object.freeze([
   'src/docx-package.mjs', 'src/docx-record-compiler.mjs', 'src/table-renderer.mjs',
   'src/ineln-view.mjs', 'src/ineln-protocol.mjs', 'src/ineln-auth.mjs',
   'src/ineln-headless-publisher.mjs', 'src/ineln-targets-attachments.mjs',
-  'src/credential-store.mjs', 'src/local-ai-assistant.mjs', 'src/local-gui-server.mjs', 'src/ineln-mcp-server.mjs',
-  'src/pdf-record-compiler.mjs', 'src/record-blocks.mjs', 'src/runtime-logger.mjs', 'prompts/agent.md',
+  'src/credential-store.mjs', 'src/ai-transport.mjs', 'src/local-ai-assistant.mjs', 'src/local-gui-server.mjs', 'src/ineln-mcp-server.mjs',
+  'src/pdf-record-compiler.mjs', 'src/record-blocks.mjs', 'src/record-sections.mjs', 'src/runtime-logger.mjs', 'prompts/agent.md',
   'ui/index.html', 'ui/style.css', 'ui/app.js', 'docs/使用说明-发给同门.md', 'docs/round-two-usage.md',
 ]);
 
@@ -144,8 +144,8 @@ export function buildPortableDist({ nodePath = process.execPath, outDir = defaul
       copyFileSync(backups.get(source) ?? source, target, constants.COPYFILE_EXCL);
       writtenFiles.push(target);
     }
-    if (scanContents(destination, expected, updateDirectory).length !== 24) {
-      throw new Error('便携包文件清单应恰好包含 24 个文件。');
+    if (scanContents(destination, expected, updateDirectory).length !== expected.size) {
+      throw new Error('便携包文件清单应恰好包含 '+expected.size+' 个文件。');
     }
   } catch (error) {
     const cleanupErrors = [];

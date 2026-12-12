@@ -548,3 +548,93 @@ test('AI allowlist includes Fudan CFFF defaults, rejects path/port/DNS bypasses 
     assert.ok(!output.includes('console.cfff.fudan.edu.cn'));
   }
 });
+
+test('429 retries the current batch and model parameter fallbacks persist across later batches', async t => {
+  const attempts = [], progress = [];
+  const port = await listen(t,async (req,res)=>{
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    attempts.push(payload);
+    if (attempts.length === 1) return res.writeHead(429,{'Retry-After':'0'}).end();
+    if ('temperature' in payload) return res.writeHead(400).end(JSON.stringify({error:{code:'unsupported_parameter',param:'temperature'}}));
+    if ('stream' in payload) return res.writeHead(400).end(JSON.stringify({error:{message:'stream is not supported'}}));
+    const items = JSON.parse(payload.messages[1].content);
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({items})}}]}));
+  });
+  const ai = createLocalAiAssistant({baseUrl:'http://127.0.0.1:'+port,model:'paper'});
+  const result = await ai.organizeDetailed(bundle,{onProgress:e=>progress.push(e)});
+  assert.deepEqual(result.bundle,bundle);
+  assert.ok(progress.some(e=>e.type==='retry_wait' && e.waitMs===0));
+  assert.equal(attempts.length,5);
+  assert.deepEqual(attempts[0],attempts[1]);
+  assert.ok(attempts.slice(3).every(p=>!('temperature' in p) && !('stream' in p)));
+});
+
+test('context limits split only the rejected batch for both modes, with no lost or duplicated input', async t => {
+  const accepted = [];
+  const port = await listen(t,async (req,res)=>{
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const input = JSON.parse(JSON.parse(raw).messages[1].content);
+    const items = input.items ?? input;
+    if (items.length > 1) return res.writeHead(400).end('{"error":{"code":"context_length_exceeded"}}');
+    accepted.push(items[0].text);
+    const answer = input.items ? {procedure:items.map(i=>({kind:'paragraph',text:i.text}))} : {items};
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}));
+  });
+  const source = {metadata:{},materialsRows:[],media:[],auditNotes:[],procedureHtml:'<p>Fold</p><p>Press</p><p>Open</p>',resultsHtml:''};
+  const ai = createLocalAiAssistant({baseUrl:'http://127.0.0.1:'+port,model:'paper'});
+  const polished = await ai.organizeDetailed(source);
+  assert.equal(polished.summary.unchanged,3);
+  const arranged = await ai.structureDetailed(source);
+  assert.deepEqual(arranged.blocks.procedureBlocks.map(b=>b.text),['Fold','Press','Open']);
+  assert.deepEqual(accepted,['Fold','Press','Open','Fold','Press','Open']);
+});
+
+test('unknown 400 stops at its batch, preserves completed polish and never exposes the provider message', async t=>{
+  const marker = 'fictional-provider-detail';
+  const logger = createRuntimeLogger();
+  let count = 0;
+  const port = await listen(t,async (req,res)=>{
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    if (++count === 2) return res.writeHead(400).end(JSON.stringify({error:{message:marker}}));
+    const items = JSON.parse(JSON.parse(raw).messages[1].content);
+    items.forEach(i=>{i.text += ' edited';});
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({items})}}]}));
+  });
+  const committed = [];
+  const ai = createLocalAiAssistant({baseUrl:'http://127.0.0.1:'+port,model:'paper',onLog:logger.onLog});
+  await assert.rejects(ai.organizeDetailed(bundle,{onProgress:e=>{if (e.type==='batch_done') committed.push(e.bundle);}}),
+    e=>e.code==='BAD_REQUEST' && /第 2 .*HTTP 400/.test(e.message) && !e.message.includes(marker));
+  assert.equal(count,2);
+  assert.equal(committed.length,1);
+  assert.equal(committed[0].metadata.title,bundle.metadata.title+' edited');
+  assert.equal(committed[0].procedureHtml,bundle.procedureHtml);
+  assert.match(logger.exportText(),/"reason":"BAD_REQUEST"/);
+  assert.ok(!logger.exportText().includes(marker));
+});
+
+test('rate-limit backoff is bounded, observes long Retry-After and can be cancelled', async t=>{
+  let hits = 0, seconds = '0', quota = false;
+  const port = await listen(t,(_req,res)=>{
+    hits++;
+    res.writeHead(429,{'Retry-After':seconds}).end(quota?'{"error":{"code":"insufficient_quota"}}':'{}');
+  });
+  const ai = createLocalAiAssistant({baseUrl:'http://127.0.0.1:'+port,model:'paper'});
+  await assert.rejects(ai.organizeDetailed(bundle),e=>e.code==='RATE_LIMIT');
+  assert.equal(hits,3);
+  seconds = '90';
+  await assert.rejects(ai.organizeDetailed(bundle),e=>e.code==='RATE_LIMIT');
+  assert.equal(hits,4);
+  seconds = '10';
+  const controller = new AbortController();
+  await assert.rejects(ai.organizeDetailed(bundle,{signal:controller.signal,onProgress:e=>{
+    if (e.type==='retry_wait') controller.abort();
+  }}),e=>e.code==='ABORTED');
+  assert.equal(hits,5);
+  quota = true;
+  await assert.rejects(ai.organizeDetailed(bundle),e=>e.code==='QUOTA');
+  assert.equal(hits,6);
+});

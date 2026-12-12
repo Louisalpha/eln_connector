@@ -12,7 +12,63 @@ let currentBundle, currentRevision, currentSourceId;
 let previewSynchronized = true;
 let blocks = {procedureBlocks:[], resultsBlocks:[]};
 const editedDuringAi = new Set();
-let renderedProcedure, renderedResults;
+let rendered={};
+const sectionLabels = {abstract:'摘要',purpose:'实验目的',design:'实验设计',procedure:'实验步骤',
+  results:'结果与讨论',conclusion:'结论',references:'参考文献'};
+const sections = Object.keys(sectionLabels);
+const initialSection={A:'abstract',O:'purpose',D:'design',P:'procedure',R:'results',C:'conclusion',F:'references'};
+const sectionOrder = ['abstract','purpose','design','materials','procedure','results','conclusion','references'];
+const mandatory = s=>s==='procedure' || s==='results';
+const viewId = s=>s==='procedure'?'document':s+'Document';
+const option = (value,label) => {
+  const el=document.createElement('option'); el.value=value; el.textContent=label; return el;
+};
+for (const s of sections) {
+  $('chatScope').append(option(s,'仅改'+sectionLabels[s]));
+  $('sectionFilter').append(option(s,sectionLabels[s]));
+}
+let resume, editing;
+function updateResume(progress) {
+  resume=progress;
+  const canResume=Boolean(resume);
+  $('retryAi').textContent=canResume ? '从第 '+(resume.completedBatches+1)+' 批继续' : '重新执行 AI 整理';
+  $('restartAi').hidden=!canResume || aiRunning;
+  $('resumeInfo').hidden=$('publishProgressNote').hidden=!canResume;
+  $('resumeInfo').textContent=canResume?'已完成 '+resume.completedBatches+' / '+resume.totalBatches+
+    ' 批，剩余内容暂用原文。进度保存在当前工作台内存中，退出程序后清除。':'';
+}
+function drawEditors(bundle,force=false) {
+  for (const s of sections) {
+    const html=bundle[s+'Html'] || '';
+    $(s+'Card').hidden=!mandatory(s) && !html.trim();
+    if (force || rendered[s]!==html) renderPreview(viewId(s),html,bundle.media);
+    rendered[s]=html;
+  }
+  updateLayout();
+}
+function updateLayout() {
+  if (!currentBundle) return;
+  const optional=sections.filter(s=>!mandatory(s) && currentBundle[s+'Html']?.trim());
+  const compact=$('compactSections').checked;
+  const names=sectionOrder.filter(s=>s==='materials'||mandatory(s)||!compact&&optional.includes(s))
+    .map(s=>s==='materials'?'材料与仪器':sectionLabels[s]);
+  $('publishLayout').textContent=names.join(' · ')+' · 附件。'+(optional.length ?
+    compact?'摘要、目的和设计放在步骤之前，结论和文献附在结果之后。':
+    '摘要使用鹰谷的摘要模块，目的、设计、结论和文献使用独立文本模块。只新增有内容的栏目。':'');
+}
+$('compactSections').onchange=()=>{updateLayout();invalidateReport();};
+function showServiceHint() {
+  const address=$('aiBase').value.trim();
+  const insecure=/^http:\/\//i.test(address) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)/i.test(address);
+  const campus=/^https?:\/\/console\.cfff\.fudan\.edu\.cn(?:\/|$)/i.test(address);
+  $('serviceHint').textContent=(insecure ? '此地址使用 HTTP，原文和 API Key 未经传输加密。' :
+    '启用 AI 后，文本将发送到所选服务。')+(campus ?
+    '校内接口使用 Chat Completions。请填小写模型 ID，如 deepseek-v4-flash 或 glm-5.3-flash。' : '离线导入不调用模型。');
+  $('serviceHint').dataset.error=String(insecure);
+}
+$('aiBase').addEventListener('input',showServiceHint);
+showServiceHint();
+
 
 function updateLogStats(summary) {
   if (!summary || ![summary.total,summary.warnCount,summary.errorCount].every(Number.isSafeInteger)) return;
@@ -97,10 +153,7 @@ function step(n) {
     $('step' + index).hidden = index !== n;
   }
   message('');
-  if (n === 2 && currentBundle) {
-    renderPreview('document', currentBundle.procedureHtml, currentBundle.media);
-    renderPreview('resultsDocument', currentBundle.resultsHtml, currentBundle.media);
-  }
+  if (n === 2 && currentBundle) drawEditors(currentBundle,true);
   if (n === 2 && !aiRunning) {
     $('aiPanel').hidden = !aiConfig().enabled;
     $('retryAi').hidden = !aiConfig().enabled;
@@ -132,32 +185,71 @@ function showBundle(bundle, duringAi = false) {
     $('rows').replaceChildren();
     bundle.materialsRows.forEach(row);
   }
-  if (!duringAi || renderedProcedure !== bundle.procedureHtml) renderPreview('document', bundle.procedureHtml, bundle.media);
-  if (!duringAi || renderedResults !== bundle.resultsHtml) renderPreview('resultsDocument', bundle.resultsHtml, bundle.media);
-  renderedProcedure = bundle.procedureHtml;
-  renderedResults = bundle.resultsHtml;
+  drawEditors(bundle,!duringAi);
   const list = $('audit').querySelector('ul');
   list.replaceChildren();
+  const ids=new Set(Object.values(bundle.recordBlockIds || {}).flat());
   for (const note of bundle.auditNotes || []) {
     const li = document.createElement('li');
     li.textContent = note;
+    for (const id of new Set(Array.from(String(note).matchAll(/@([AODPRCF][1-9]\d*)\b/g),m=>m[1]))) {
+      if (!ids.has(id)) continue;
+      const jump=document.createElement('button');
+      jump.textContent='定位 '+id;
+      jump.onclick=()=>{
+        $('blockTools').open=true;
+        $('sectionFilter').value='';
+        $('findBlock').value='@'+id;
+        renderBlockList();
+        $('blockTools').scrollIntoView?.({block:'center'});
+      };
+      li.append(jump);
+    }
     list.append(li);
   }
   $('audit').hidden = !list.children.length;
 }
-function renderPreview(id, html, media) {
+const previewTags = new Set('p h1 h2 h3 h4 h5 h6 span b strong i em u s sub sup br ol ul li blockquote figure figcaption table caption thead tbody tfoot tr th td img pre code'.split(' '));
+function renderPreview(id, html, media = []) {
   const template = document.createElement('template');
-  template.innerHTML = html.trim() ? html : '<p style="color:#6b7c73;font-size:13px">（本栏暂无内容）</p>';
+  template.innerHTML = html.trim() || '<p>（本栏暂无内容）</p>';
   const images = new Map(media.map(item => [item.mediaPath, item]));
-  for (const img of template.content.querySelectorAll('img')) {
-    const item = images.get(img.getAttribute('src'));
-    if (item) img.src = 'data:' + item.mimeType + ';base64,' + item.base64;
-    else img.removeAttribute('src');
+  const fragment = document.createDocumentFragment();
+  // Create passive nodes in the page. Never attach a node or an arbitrary
+  // attribute from the imported HTML to the workbench.
+  function copyChildren(source, target) {
+    for (const node of source.childNodes) {
+      if (node.nodeType === 3) { target.append(document.createTextNode(node.data)); continue; }
+      if (node.nodeType !== 1) continue;
+      const tag = node.localName;
+      if (!previewTags.has(tag)) {
+        if (['div','section','a','article','main','font','small','mark'].includes(tag)) copyChildren(node,target);
+        continue;
+      }
+      const element = document.createElement(tag);
+      if (tag === 'img') {
+        const src = node.getAttribute('src');
+        const item = images.get(src) || (src?.startsWith('data:image/') &&
+          media.find(m => src === 'data:' + m.mimeType + ';base64,' + m.base64));
+        if (item && /^image\/[a-z0-9.+-]+$/i.test(item.mimeType)) element.src = 'data:' + item.mimeType + ';base64,' + item.base64;
+        element.alt = node.getAttribute('alt') || '文档配图';
+      } else if (tag === 'td' || tag === 'th') {
+        for (const key of ['rowspan','colspan']) {
+          const value = node.getAttribute(key);
+          if (/^[1-9]\d{0,3}$/.test(value)) element.setAttribute(key,value);
+        }
+      }
+      copyChildren(node,element);
+      target.append(element);
+    }
   }
-  $(id).srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; form-action \'none\'; base-uri \'none\'"><style>body{padding:0 10px;color:#18251f;overflow-wrap:anywhere}img{max-width:100%}</style>' + template.innerHTML;
+  copyChildren(template.content,fragment);
+  $(id).replaceChildren(fragment);
 }
 function displayDocument(result, preserveEdits = false) {
   updateLogStats(result.logSummary);
+  if (result.reuseMedia && result.bundle) result.bundle.media=currentBundle?.media ?? [];
+  if (Object.hasOwn(result,'resume') || result.current) updateResume(result.resume);
   if (Number.isInteger(result.revision)) {
     currentRevision = result.revision;
     if (result.current && result.bundle) previewSynchronized = true;
@@ -190,33 +282,87 @@ function displayDocument(result, preserveEdits = false) {
   }
 }
 function renderBlockList() {
-  const list = $('blockList'), filter = $('findBlock').value.trim().toLowerCase();
+  const list = $('blockList'), filter = $('findBlock').value.trim().toLowerCase().replace(/^@/,'');
+  const nav=$('sectionNavigation'), chosen=$('sectionFilter').value;
   list.replaceChildren();
-  for (const section of ['procedure','results']) {
-    const group = blocks[section + 'Blocks'];
-    $(section + 'Count').textContent = group.length + ' 个区块';
-    for (const block of group) {
+  nav.replaceChildren();
+  const moved=sections.reduce((count,s)=>count+(blocks[s+'Blocks']||[]).filter(b=>initialSection[b.id?.[0]] && initialSection[b.id[0]]!==s).length,0);
+  $('movedCount').textContent=moved ? '有 '+moved+' 个区块移出了初始栏目，可在筛选中单独核对。' : '没有跨栏移动的区块。';
+  for (const section of sectionOrder) {
+    const group = blocks[section + 'Blocks'] || [];
+    const material=section==='materials';
+    const label=material?'材料与仪器':sectionLabels[section];
+    const count=material ? currentBundle?.materialsRows?.length || 0 : group.length;
+    if (!material) $(section + 'Count').textContent = count+' 个区块';
+    if (material || mandatory(section) || count) {
+      const jump=document.createElement('button');
+      jump.textContent=label+' · '+count;
+      jump.onclick=()=>{
+        $(section+'Card').scrollIntoView?.({block:'center',behavior:'smooth'});
+        if (!material) $(viewId(section)).focus({preventScroll:true});
+      };
+      nav.append(jump);
+    }
+    if (material || chosen && chosen!=='moved' && chosen!==section) continue;
+    for (const [i,block] of group.entries()) {
+      const from=initialSection[block.id?.[0]];
+      const relocated=from && from!==section;
+      if (chosen==='moved' && !relocated) continue;
       const preview = [block.text, block.caption, block.columns?.join(' · '), block.alt, block.mediaPath].filter(Boolean).join(' ');
       const cells = block.rows?.map(cells => cells.join(' · ')).join('\n') || '';
-      if (!(block.id + ' ' + preview + ' ' + cells).toLowerCase().includes(filter)) continue;
+      if (/^@[AODPRCF]\d+$/i.test($('findBlock').value.trim()) ? block.id.toLowerCase()!==filter :
+          !(block.id + ' ' + label+' '+preview + ' ' + cells).toLowerCase().includes(filter)) continue;
       const li = document.createElement('li'), text = document.createElement('span');
-      text.textContent = '[' + block.id + '] ' + preview.slice(0, 120);
-      const destination = section === 'procedure' ? 'results' : 'procedure';
-      const move = document.createElement('button'), cite = document.createElement('button');
-      move.textContent = destination === 'results' ? '移至实验结果' : '移至实验步骤';
-      move.disabled = aiRunning;
-      move.onclick = run(async () => {
+      text.textContent = '[' + block.id + '] '+(relocated?sectionLabels[from]+' → ':'')+label+' · ' + preview.slice(0, 120);
+      const select=document.createElement('select');
+      select.setAttribute('aria-label',block.id+' 目标栏目');
+      for (const s of sections) if (s!==section) select.append(option(s,sectionLabels[s]));
+      select.value=section==='procedure'?'results':'procedure';
+      select.disabled=aiRunning;
+      const submit=extra=>run(async()=>{
         editedDuringAi.clear();
-        displayDocument(await request('blocks/move', {revision:currentRevision, blockId:block.id, section:destination, edits:currentEdits()}), true);
-        invalidateReport();
-        message('已移动区块 ' + block.id + '。');
+        const result=await request('blocks/move',{revision:currentRevision,blockId:block.id,edits:currentEdits(),...extra});
+        displayDocument(result,true); invalidateReport();
+        message('已移动 '+block.id+' 到'+sectionLabels[extra.section]+'。');
+      })();
+      const button=(title,action,disabled=aiRunning)=>{
+        const b=document.createElement('button');
+        b.textContent=title; b.disabled=disabled; b.onclick=action;
+        b.setAttribute('aria-label',block.id+' '+title);
+        return b;
+      };
+      const move=button('移至',()=>submit({section:select.value}));
+      const cite=button('引用 @'+block.id,()=>{
+        $('chatInput').value += ' @'+block.id+' '; $('chatInput').focus();
+      },false);
+      const edit=button(['heading','paragraph'].includes(block.kind)?'编辑':'改图表标题',()=>{
+        editing={blockId:block.id,revision:currentRevision};
+        $('blockTitle').textContent='编辑 '+label+' · '+block.id;
+        $('blockError').textContent='';
+        $('blockText').value=block.text ?? block.caption ?? '';
+        $('blockEditor').showModal();
+        $('blockText').focus();
       });
-      cite.textContent = '引用 @' + block.id;
-      cite.onclick = () => { $('chatInput').value += ' @' + block.id + ' '; $('chatInput').focus(); };
-      li.append(text, move, cite); list.append(li);
+      const up=button('上移',()=>submit({section,direction:'up'}),aiRunning||i===0);
+      const down=button('下移',()=>submit({section,direction:'down'}),aiRunning||i===group.length-1);
+      li.append(text,move,select,cite,edit,up,down);
+      if (block.kind==='heading') li.append(button('整节移动',()=>submit({section:select.value,withChildren:true})));
+      list.append(li);
     }
   }
 }
+$('sectionFilter').onchange=renderBlockList;
+$('cancelBlock').onclick=()=>{editing=null;$('blockEditor').close();};
+$('blockForm').onsubmit=run(async()=>{
+  if (!editing) return;
+  try {
+    const result=await request('blocks/edit',{...editing,edits:currentEdits(),text:$('blockText').value});
+    editing=null;
+    $('blockEditor').close();
+    displayDocument(result); invalidateReport();
+    message('区块修改已应用，可撤销。');
+  } catch (error) { $('blockError').textContent=error.message; }
+});
 $('findBlock').oninput = renderBlockList;
 function mode() { return document.querySelector('[name=mode]:checked').value; }
 function aiConfig() {
@@ -236,6 +382,15 @@ for (const [id, field] of [['title','title'], ['keywords','keywords'], ['rows','
 }
 
 function renderAiEvent(event, chat) {
+  if (event.type === 'retry_wait') {
+    const why = {RATE_LIMIT:'服务限流',UPSTREAM:'服务暂时不可用',INCOMPLETE_STREAM:'回复中断',NETWORK:'连接中断'};
+    $('aiActivity').textContent = (why[event.reason] ?? '服务暂时不可用')+'，将在 ' + Math.ceil(event.waitMs / 1000) + ' 秒后重试当前请求。';
+    $('aiSnippet').textContent='';
+    if (chat) $('chatStatus').textContent = $('aiActivity').textContent;
+  }
+  if (event.type==='split') $('aiActivity').textContent='本批过长，已拆成更小的批次。已完成部分不重复发送。';
+  if (event.type==='compatibility') $('aiActivity').textContent='已按服务要求移除不支持的'+
+    (event.reason==='STREAM'?'流式响应':'温度')+'参数，正在重试。';
   if (event.type === 'activity') {
     $('aiActivity').textContent = (event.phase === 'thinking' ? '模型正在思考推理…' : '正在输出修订文本…') +
       (Number.isFinite(event.chars) ? ' 已输出 ' + event.chars + ' 字' : '');
@@ -273,16 +428,19 @@ function renderAiEvent(event, chat) {
     displayDocument(event, true);
   }
 }
-async function organizePreview(chat = false, retry = false) {
+async function organizePreview(chat = false, retry = false, restart = false) {
   const ai = aiConfig();
   if (!ai.baseUrl) throw new Error('请先在导入页填写允许的 AI 服务地址。');
   const prompt = $('chatInput').value.trim();
   if (chat && !prompt) throw new Error('请输入问题或修改要求。');
-  const targetBlockIds = [...new Set(Array.from(prompt.matchAll(/@([PR]\d+)\b/gi), match => match[1].toUpperCase()))];
+  const targetBlockIds = [...new Set(Array.from(prompt.matchAll(/@([AODPRCF]\d+)\b/gi), match => match[1].toUpperCase()))];
   const body = chat ? {message:prompt, scope:$('chatScope').value, targetBlockIds, ai:{...ai,enabled:true}} :
-    {mode:mode() === 'ai' ? 'polish' : 'structure', supplementalNotes:$('supplementalNotes').value.trim(), ai};
+    {mode:mode() === 'ai' ? 'polish' : 'structure', routingOnly:mode()==='structure' && $('routingOnly').checked,
+      supplementalNotes:$('supplementalNotes').value.trim(), ai};
   body.edits = currentEdits();
   if (retry) body.retry = true;
+  if (retry && resume && !restart) body.resume=true;
+  if (restart) body.restart=true;
   body.revision = currentRevision;
   aiRunning = true;
   invalidateReport();
@@ -296,8 +454,9 @@ async function organizePreview(chat = false, retry = false) {
   $('aiProgressLabel').textContent = chat ? '正在处理对话…' : '正在准备整理…';
   $('aiProgress').value = 0;
   $('retryAi').hidden = true;
+  $('restartAi').hidden = true;
   $('stopAi').hidden = false;
-  $('stopAi').textContent = chat ? '停止对话' : body.mode === 'structure' ? '停止整理（保留整理前原稿）' : '停止整理（保留当前已改内容）';
+  $('stopAi').textContent = chat ? '停止对话' : body.mode === 'structure' ? '停止整理（保留整理前原稿和已完成批次）' : '停止整理（保留当前已改内容）';
   $('stopAi').disabled = true;
   $('stopChat').hidden = !chat;
   $('stopChat').disabled = true;
@@ -333,10 +492,12 @@ async function organizePreview(chat = false, retry = false) {
           displayDocument(event, true);
           terminal = true;
           const label = event.type === 'cancelled' ?
-            (chat ? '已停止对话，未应用本次修改。' : body.mode === 'structure' ? '已停止整理，已保留整理前原稿。' : '已停止，已完成批次的修改已保留。') :
+            (chat ? '已停止对话，未应用本次修改。' : resume ? '已停止，已完成的批次已保留，可继续整理。' :
+              body.mode === 'structure' ? '已停止整理，已保留整理前原稿。' : '已停止，已完成批次的修改已保留。') :
             chat ? '本地 AI 已回复，已应用 ' + (event.appliedCount ?? 0) + ' 项修改。' :
             event.summary ? '整理完成。已修改 ' + event.summary.updated + ' 段，自动保护 ' + event.summary.kept_original + ' 段。' :
-            '整理完成，请核对步骤、结果及对话中的分类说明。';
+            event.warnings?.length ? '整理完成，有 '+event.warnings.length+' 条核对提示。请复核栏目和原文。' :
+            '整理完成，请核对栏目、图表和分类说明。';
           if (chat && event.type === 'done' && $('chatInput').value.trim() === prompt) $('chatInput').value = '';
           if (chat) $('chatStatus').textContent = label;
           if (event.type === 'done') {
@@ -375,12 +536,14 @@ async function organizePreview(chat = false, retry = false) {
     $('stopChat').hidden = true;
     syncUndo();
     $('retryAi').hidden = !aiConfig().enabled;
+    updateResume(resume);
     renderBlockList();
   }
 }
 $('retryAi').onclick = run(() => organizePreview(false,true));
+$('restartAi').onclick = run(() => organizePreview(false,true,true));
 $('sendChat').onclick = run(() => organizePreview(true));
-$('askClassify').onclick = () => { $('chatInput').value = '请检查步骤与结果的归类，并说明哪些区块需要移动。 ' + $('chatInput').value; $('chatInput').focus(); };
+$('askClassify').onclick = () => { $('chatInput').value = '请检查各栏归类，特别核对目的、设计、实际步骤、实测结果与结论。说明建议移动的区块编号及理由，不要修改原稿。 ' + $('chatInput').value; $('chatInput').focus(); };
 $('askTable').onclick = () => { $('chatInput').value = '请把引用区块中的结构化清单整理为三线表。 ' + $('chatInput').value; $('chatInput').focus(); };
 $('stopChat').onclick = $('stopAi').onclick = async () => {
   $('stopAi').disabled = true;
@@ -388,11 +551,14 @@ $('stopChat').onclick = $('stopAi').onclick = async () => {
   try { await request('organize/cancel'); }
   catch (error) { message(error.message, true); $('stopAi').disabled = $('stopChat').disabled = false; }
 };
-document.querySelectorAll('[name=mode]').forEach(input => { input.onchange = () => { $('aiOptions').hidden = !aiConfig().enabled; }; });
+document.querySelectorAll('[name=mode]').forEach(input => { input.onchange = () => {
+  $('aiOptions').hidden = !aiConfig().enabled;
+  $('routingOnlyLabel').hidden=mode()!=='structure';
+}; });
 $('models').onclick = run(async () => {
   const { models } = await request('models', { ai: aiConfig() });
   $('modelList').replaceChildren(...models.map(id => new Option(id, id)));
-  if (!$('aiModel').value && models.length) $('aiModel').value = models[0];
+  if (!$('aiModel').value && models.length) $('aiModel').value = ['deepseek-v4-flash','glm-5.3-flash'].find(m=>models.includes(m)) || models[0];
   message('可选模型 ' + models.length + ' 个。');
 }, '正在读取 AI 模型列表…');
 async function importSource(useText) {
@@ -402,7 +568,9 @@ async function importSource(useText) {
   if (!useText && !file && !text.trim()) throw new Error('请先选择文件或输入实验流水账。');
   const fromFile = !useText && file;
   const result = fromFile ? await request('import', null, file) : await request('import-text', {text});
-  $('findBlock').value = $('chatInput').value = $('chatStatus').textContent = '';
+  $('sectionFilter').value = $('findBlock').value = $('chatInput').value = $('chatStatus').textContent = '';
+  updateResume(null);
+  $('compactSections').checked=false;
   canUndo = false;
   blocks = {procedureBlocks:[],resultsBlocks:[]};
   currentBundle = currentRevision = currentSourceId = undefined;
@@ -530,6 +698,8 @@ $('clearCred').onclick = run(async () => {
 });
 function resetTargets() {
   $('targetList').replaceChildren();
+  $('targetPreview').hidden=true;
+  $('checkTarget').hidden=$('keepMetadataLabel').hidden=$('targetType').value==='new';
   $('targetLabel').hidden = true;
   $('numberLabel').hidden = $('targetType').value !== 'number';
   $('targetHint').hidden = !$('numberLabel').hidden;
@@ -540,34 +710,56 @@ $('testAuth').onclick = run(async () => {
   resetTargets();
   handle(await request('auth/test', connectionInput()));
 }, '正在测试登录并读取目标数量…');
+function showTargetPreview(report) {
+  const labels={...sectionLabels,materials:'材料与仪器',attachments:'附件',title:'标题',keywords:'关键词'};
+  const list=keys=>keys.map(k=>labels[k]).join('、') || '无';
+  const data=[
+    ['目标页',report.tabName || 'ID '+report.expId],
+    ['将新增',list(report.add)],['正文或材料有变化',list(report.changed)],
+    ['将清空',list(report.clear)],['标题与关键词有变化',list(report.metadata)],
+    ['保留的原栏目',list(report.preservedSections)],
+    ['待上传',report.imagesToUpload+' 张图片，'+report.attachmentsToUpload+' 个附件，跳过同名附件 '+report.attachmentsSkipped+' 个'],
+  ];
+  renderReport('targetPreview',data);
+  message(report.clear.length ? '注意，保存会清空部分栏目。请核对后再操作。' : '只读核对完成，尚未修改草稿。',!!report.clear.length);
+}
 function showReport(report) {
   const r = report.readback;
   const data = [
     ['目标实验页', [report.tabName, report.expId && 'ID ' + report.expId].filter(Boolean).join(' · ')],
-    ['保存回执', report.receiptRecovered ? '会话重连后已通过完整回读确认' :
-      report.receiptConfirmed || report.saved === true ? '已确认' : '服务端未返回标准回执，已通过完整回读确认内容一致'],
+    ['保存回执', report.unchanged ? '原页内容一致，已跳过保存。' :
+      report.receiptRecovered ? '会话重连后已通过完整回读确认' :
+      report.receiptConfirmed || report.saved === true ? '已确认' :
+        (report.receiptHttpStatus?'鹰谷返回 HTTP '+report.receiptHttpStatus+'，':'')+
+        '服务端未返回标准回执，已通过完整回读确认内容一致。无法确认本次保存是否生效，请勿重复上传。'],
     ['标题与关键词', '与待存内容一致'], ['材料表', r.materialRows + ' 行，六列逐格核对通过'],
     ['模块', '顺序与标识已核对，本次新增 ' + report.modulesAdded + ' 个'],
     ['三线表与配图', r.tables + ' 张表，' + r.images + ' 处图片引用，本次上传 ' + report.imagesUploaded + ' 张'],
     ['附件', '回读 ' + r.attachments + ' 个，本次上传 ' + report.attachmentsUploaded + ' 个' +
       (report.attachmentsSkipped?.length ? '；已跳过同名文件：' + report.attachmentsSkipped.join('、') : '')],
   ];
-  for (const [key, label] of [['procedure', '步骤正文'], ['results', '结果正文']]) {
+  for (const key of sections) {
     const m = r.editors[key];
+    if (!m) continue;
+    const label = key==='procedure' ? '步骤正文' : key==='results' ? '结果正文' : sectionLabels[key];
     data.push([label, m.tables + ' 张表，' + m.images + ' 处配图，' + m.mergedCells + ' 个合并单元格。已核对 ' +
       m.thickBorders + ' 处粗边线、' + m.thinBorders + ' 处细边线、' + m.fontSpans + ' 处字体标注，以及正文和链接。']);
   }
+  if (report.preservedSections?.length) data.push(['保留的原栏目',report.preservedSections.map(s=>sectionLabels[s]).join('、')]);
   if (r.uploadedFiles?.length) data.push(['回读文件清单', r.uploadedFiles.map(f => f.fileName + '（ID ' + f.fileId + '）').join('、')]);
-  const dl = $('report').querySelector('dl');
+  renderReport('report',data);
+  $('publish').disabled = true;
+}
+function renderReport(id,data) {
+  const dl = $(id).querySelector('dl');
   dl.replaceChildren();
   for (const [key, value] of data) {
     const dt = document.createElement('dt'), dd = document.createElement('dd');
     dt.textContent = key; dd.textContent = value;
     dl.append(dt, dd);
   }
-  $('report').hidden = false;
-  $('publish').disabled = true;
-  $('report').focus();
+  $(id).hidden = false;
+  $(id).focus();
 }
 function handle(result) {
   if (Number.isInteger(result.revision)) currentRevision = result.revision;
@@ -587,31 +779,41 @@ function handle(result) {
     return;
   }
   $('account').value = $('password').value = $('cookieHeader').value = '';
-  testedConnection = result.selectTarget || result.published;
+  testedConnection = result.selectTarget || result.published || result.unchanged || result.previewOnly;
   if (result.selectTarget) {
     const draft = $('targetType').value === 'draft';
     $('targetCaption').textContent = draft ? '我的草稿' : '新页所属记录本';
     const list = draft ? result.drafts.map(e => [e.expId, [e.expNum, e.title, e.status].filter(Boolean).join(' · ')]) : result.books.map(e => [e.bookId, e.name]);
     $('targetList').replaceChildren(new Option('请选择…', ''), ...list.map(([id, label]) => new Option(label || id, id)));
     $('targetLabel').hidden = false;
-    message(list.length ? '选定目标后，再次点击“立即登录并上传”。' : '当前账号没有可选目标。');
-  } else if (result.published) {
+    message(list.length ? (draft?'选定草稿后，可先只读核对目标，或直接上传。':'选定记录本后，再次点击“立即登录并上传”。') : '当前账号没有可选目标。');
+  } else if (result.previewOnly) {
+    showTargetPreview(result.report);
+  } else if (result.published || result.unchanged) {
     resetTargets();
     showReport(result.report);
-    message('回读核验完成。');
+    message(result.unchanged?'内容已一致，未发送保存请求。':
+      result.report.saved===null?'回读内容一致，保存回执未确认。请勿重复上传。':'回读核验完成。',result.report.saved===null);
   }
 }
-$('publish').onclick = run(async () => {
+async function sendToTarget(previewOnly) {
+  if (!imported || aiRunning || !previewSynchronized) throw new Error('请先导入记录并核对最新预览。');
+  $('targetPreview').hidden=true;
   const type = $('targetType').value;
   if (!$('targetLabel').hidden && !$('targetList').value) throw new Error('请先选择目标。');
   const value = type === 'number' ? $('expNum').value : $('targetList').value;
-  try { handle(await request('publish', { ...currentEdits(), revision:currentRevision,
+  try { handle(await request(previewOnly?'preview-target':'publish', { ...currentEdits(), revision:currentRevision,
     allowDuplicateAttachmentNames: $('allowDuplicateAttachments').checked,
+    keepTargetMetadata:type!=='new' && $('keepMetadata').checked,
+    compactSections:$('compactSections').checked,reuseExistingImages:$('reuseImages').checked,
     attachSource: $('attachWord').checked, attachmentIds: fileIds, target: { type, value },
     ...connectionInput() })); }
   catch (error) { resetTargets(); throw error; }
-}, '正在连接鹰谷，请等待操作完成…');
+}
+$('checkTarget').onclick=run(()=>sendToTarget(true),'正在只读核对目标草稿和已有图片…');
+$('publish').onclick=run(()=>sendToTarget(false),'正在连接鹰谷，请等待操作完成…');
 function invalidateReport() {
+  $('targetPreview').hidden = true;
   $('report').hidden = true;
   $('publish').disabled = aiRunning || !imported || !previewSynchronized;
 }
@@ -636,7 +838,7 @@ async function refreshWorkbench(preserveEdits = false) {
   $('files').replaceChildren();
   (state.attachments || []).forEach(addAttachment);
   displayTemplate(state.template);
-  renderedProcedure = renderedResults = undefined;
+  rendered={};
   displayDocument(state, preserveEdits && sameSource);
   previewSynchronized = true;
 }

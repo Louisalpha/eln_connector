@@ -1,6 +1,8 @@
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 
 export const PORTABLE_FOLDER = '鹰谷实验记录助手-便携版';
+export const MAC_FOLDER = 'InELN-macOS';
+const macMode = name=>name===MAC_FOLDER+'/Start-InELN.command' ? 0o100755 : 0o100644;
 const utf8 = 0x0800;
 const deflate = 8;
 const localSignature = 0x04034b50;
@@ -13,8 +15,9 @@ function fail(message) {
   throw new Error('发布 ZIP ' + message + '。');
 }
 
-function checkName(name, seen) {
-  if (typeof name !== 'string' || !name.isWellFormed() || !name.startsWith(PORTABLE_FOLDER + '/')) {
+function checkName(name, seen, macOS) {
+  const folder=macOS ? MAC_FOLDER : PORTABLE_FOLDER;
+  if (typeof name !== 'string' || !name.isWellFormed() || !name.startsWith(folder + '/')) {
     fail('条目须位于便携版顶层文件夹内');
   }
   const segments = name.split('/');
@@ -42,11 +45,11 @@ function checkZip32(length) {
 }
 
 // Each entry has a complete archive name, file bytes and an optional modification time.
-export function createZipBuffer(entries) {
+export function createZipBuffer(entries,{macOS=false}={}) {
   if (!Array.isArray(entries) || entries.length >= 0xffff) fail('条目数无效');
   const seen = new Set();
   const sorted = entries.map(({name, data, mtime}) => {
-    checkName(name, seen);
+    checkName(name, seen, macOS);
     const filename = Buffer.from(name, 'utf8');
     if (filename.length > 0xffff || !(data instanceof Uint8Array)) fail('文件名过长或文件数据无效');
     checkZip32(data.byteLength);
@@ -74,7 +77,8 @@ export function createZipBuffer(entries) {
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(centralSignature, 0);
-    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(macOS ? 0x0314 : 20, 4);
+    if (macOS) central.writeUInt16LE(macMode(filename.toString('utf8')),40);
     // Version needed through extra-field length are identical in both header layouts.
     local.copy(central, 6, 4, 30);
     central.writeUInt32LE(localOffset, 42);
@@ -94,7 +98,7 @@ export function createZipBuffer(entries) {
 }
 
 // Inspect the single-disk, descriptor-free release format and check the actual inflated payloads.
-export function inspectZipBuffer(buffer) {
+export function inspectZipBuffer(buffer,{macOS=false}={}) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 22) fail('文件不完整');
   const end = buffer.length - 22;
   if (buffer.readUInt32LE(end) !== endSignature || buffer.readUInt32LE(end + 4) !== 0 ||
@@ -123,7 +127,10 @@ export function inspectZipBuffer(buffer) {
     if (central + 46 + nameLength > end) fail('中央目录文件名超出边界');
     const nameBytes = buffer.subarray(central + 46, central + 46 + nameLength);
     const name = decoder.decode(nameBytes);
-    checkName(name, seen);
+    checkName(name, seen, macOS);
+    if (macOS && (buffer.readUInt16LE(central+4)!==0x0314 || buffer.readUInt16LE(central+40)!==macMode(name))) {
+      fail('macOS 文件执行权限不正确');
+    }
 
     const dataOffset = localOffset + 30 + nameLength;
     if (localOffset !== nextLocal || dataOffset + compressedSize > directoryStart ||

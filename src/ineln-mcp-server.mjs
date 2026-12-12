@@ -9,6 +9,7 @@ import { checkDraftAcknowledgement, createInElnClient, decodeTempData, isObject,
 import { renderTable } from './table-renderer.mjs';
 import { materialFields, publishDocxHeadless, PublicationError } from './ineln-headless-publisher.mjs';
 import { moduleTypeFromComponentId } from './ineln-view.mjs';
+import { optionalSections, sectionOfEditor, sections, isEditorType } from './record-sections.mjs';
 import { listTargets } from './ineln-targets-attachments.mjs';
 import { AuthError, createAuthSession, DEFAULT_AUTH_BASE, DEFAULT_ELN_BASE } from './ineln-auth.mjs';
 import { createCredentialStore } from './credential-store.mjs';
@@ -17,12 +18,13 @@ class ToolError extends Error {}
 function fail(message) { throw new ToolError(message); }
 const has = (object, key) => Object.hasOwn(object, key);
 const roles = {
+  ...Object.fromEntries(optionalSections.map(role=>[role,[role]])),
   materials: ['materials', 'materials table', 'materials & instruments', 'materials and instruments', '实验材料', '材料', '实验材料表', '材料与仪器', '实验材料与仪器'],
   procedure: ['procedure', 'experimental procedure', '实验步骤', '实验操作', '实验过程', '实验方法'],
   results: ['results', 'experimental results', 'results & discussion', 'results and discussion', '实验结果', '结果', '结果与分析', '结果与讨论'],
 };
 const editable = new Set(['editor_data', 'define_data']);
-const knownTypes = new Set([...editable, 'upload_file_data']);
+const knownTypes = new Set([...editable, 'upload_file_data','abstract_data','lite_data','operation_data','discuss_data']);
 const identityFields = ['exp_id', 'id', 'experiment_id', 'expId', 'experimentId'];
 const supportedVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
@@ -49,13 +51,14 @@ const toolList = [
   },
   {
     name: 'eln_publish_docx_headless',
-    description: 'Publish a DOCX or bundle into an editable draft. New pages require explicit create_new_page and book_id.',
+    description: 'Preview changes to an existing draft with preview_only, or publish a DOCX or bundle to a draft. New pages require explicit create_new_page and book_id.',
     inputSchema: {
       ...schema({
         ...connectionSchema, ...targetSchema, docx_path:string, bundle_path:string, bundle:{type:'object'}, bundle_dir:string,
         out_dir:string, title:string, keywords:string, verify:boolean, attach_docx:boolean, original_docx_path:string,
         extra_attachment_paths:{type:'array', items:string}, image_url_map:{type:'object', additionalProperties:string},
-        company_id:idSchema, repair_materials_relay_id:idSchema, reuse_existing_images:boolean,
+        company_id:idSchema, repair_materials_relay_id:idSchema, reuse_existing_images:boolean, compact_sections:boolean,
+        preview_only:boolean, keep_target_metadata:boolean, skip_unchanged:boolean,
       }, []),
       allOf:[
         {oneOf:['docx_path','bundle_path','bundle'].map(k => ({required:[k]}))},
@@ -73,7 +76,7 @@ const toolList = [
       ...schema({
         exp_id: idSchema, payload: { type: 'object' }, bundle_path: { type: 'string' },
         template: { type: 'object', description: 'Locally verified base_data/module_data template for the same record.' },
-        module_map: { type: 'object', description: 'Map materials/procedure/results to module IDs, dictionary keys, or {index:N}.' },
+        module_map: { type: 'object', description: 'Map materials and editor sections (including design) to module IDs, dictionary keys, or {index:N}.' },
         image_url_map: { type: 'object', additionalProperties: { type: 'string' },
           description: 'Map local media paths to already verified, browser-accessible image URLs.' },
       }, ['exp_id']),
@@ -140,7 +143,8 @@ function describe(module, key, index) {
   if (new Set(types).size > 1) fail('Conflicting module type descriptors.');
   const ids = isObject(module) ? [module.id, module.module_id, module.moduleId, info.real_id, info.exp_module_relay_id].filter(v =>
     typeof v === 'string' || Number.isSafeInteger(v)).map(String) : [];
-  return { module, key, index, type: types[0] ?? moduleTypeFromComponentId(info.component_id), ids, names: names.filter(v => typeof v === 'string') };
+  const type = types[0] ?? moduleTypeFromComponentId(info.component_id);
+  return { module, key, index, type: isEditorType(type) ? 'editor_data' : type, ids, names: names.filter(v => typeof v === 'string') };
 }
 
 function descriptors(collection) {
@@ -226,7 +230,8 @@ function mergeWire(current, incoming, expId, template = false) {
 
 function selectRole(modules, role, selector) {
   const expected = role === 'materials' ? 'define_data' : 'editor_data';
-  const choices = modules.filter(module => module.type === expected);
+  const choices = modules.filter(entry => entry.type === expected && (role!=='materials' ||
+    !entry.module.info?.component_type || String(entry.module.info.component_type)==='2'));
   if (isObject(selector) && Number.isInteger(selector.index) && selector.index >= 0) {
     return onlyOne(choices.filter(item => item.index === selector.index));
   }
@@ -235,7 +240,8 @@ function selectRole(modules, role, selector) {
   }
   if (selector !== undefined) fail('Invalid module selector.');
   return onlyOne(choices.filter(item => [item.key, ...item.names].some(name =>
-    typeof name === 'string' && roles[role].includes(name.trim().replace(/\s+/g, ' ').toLowerCase()))));
+    typeof name === 'string' && (roles[role].includes(name.trim().replace(/\s+/g, ' ').toLowerCase()) ||
+      sectionOfEditor(name)===role))));
 }
 
 function verifiedUrl(value) {
@@ -282,6 +288,7 @@ function wireImages(current, draft, imageMap) {
 function applyBundle(draft, bundle, mapping, imageMap) {
   if (!isObject(bundle) || !Array.isArray(bundle.materialsRows) || !Array.isArray(bundle.media) ||
       typeof bundle.procedureHtml !== 'string' || typeof bundle.resultsHtml !== 'string' ||
+      optionalSections.some(s=>bundle[s+'Html']!==undefined && typeof bundle[s+'Html']!=='string') ||
       !bundle.materialsRows.every(row => Array.isArray(row) && row.length === 6 && row.every(v => typeof v === 'string'))) {
     fail('Unsupported DOCX bundle layout.');
   }
@@ -295,11 +302,11 @@ function applyBundle(draft, bundle, mapping, imageMap) {
   const modules = descriptors(draft.module_data);
   const chosen = new Set();
   const referenced = new Set();
-  for (const role of ['procedure', 'results']) {
+  for (const role of sections) {
     const html = bundle[role + 'Html'];
     if (!html) continue;
     const selected = selectRole(modules, role, mapping[role]);
-    if (chosen.has(selected)) fail('Procedure and results require different target modules.');
+    if (chosen.has(selected)) fail('Editor sections require different target modules.');
     chosen.add(selected);
     const data = selected.module?.data;
     if (!isObject(data) || typeof data.html !== 'string' || !Array.isArray(data.links)) {
@@ -381,7 +388,8 @@ const optionNames = {base_url:'baseUrl', eln_base:'elnBase', auth_base:'authBase
   exp_id:'expId', exp_num:'expNum', create_new_page:'createNewPage', book_id:'bookId', docx_path:'docxPath',
   bundle_path:'bundlePath', bundle_dir:'bundleDir', out_dir:'outDir', attach_docx:'attachDocx',
   original_docx_path:'originalDocxPath', extra_attachment_paths:'extraAttachmentPaths', image_url_map:'imageUrlMap',
-  company_id:'companyId', repair_materials_relay_id:'repairMaterialsRelayId', reuse_existing_images:'reuseExistingImages'};
+  company_id:'companyId', repair_materials_relay_id:'repairMaterialsRelayId', reuse_existing_images:'reuseExistingImages', compact_sections:'compactSections',
+  preview_only:'previewOnly', keep_target_metadata:'keepTargetMetadata', skip_unchanged:'skipUnchanged'};
 
 function validInput(value, rule) {
   if (rule.anyOf) return rule.anyOf.some(r => validInput(value, r));
@@ -444,7 +452,7 @@ async function dispatch(req, deps) {
       const wanted = req.params?.protocolVersion;
       return result({
         protocolVersion: supportedVersions.includes(wanted) ? wanted : supportedVersions[0],
-        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.0.2' },
+        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.1.0' },
       });
     }
     case 'ping': return result({});

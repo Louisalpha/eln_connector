@@ -11,6 +11,7 @@ import { blocksToBundle, bundleToBlocks } from '../src/record-blocks.mjs';
 import { AuthError } from '../src/ineln-auth.mjs';
 import { makeMock, expId } from './fixtures/ineln-mock.mjs';
 import { syntheticAnnotatedPdf } from './fixtures/make-pdf.mjs';
+import { paperBridgeDocx } from './fixtures/make-docx.mjs';
 
 const word = new URL('../examples/synthetic-record.docx', import.meta.url);
 const testDirectory = fileURLToPath(new URL('.', import.meta.url));
@@ -44,7 +45,119 @@ async function gui(t, options = {}) {
 }
 const credentials = {account:'mock-gui-account', password:'mock-gui-password'};
 const edit = {title:'本机合成标题',keywords:'fixture',rows:[['A','B','C','D','E','F']],
-  target:{type:'number',value:'N260769-002'},attachmentIds:[],attachDocx:false};
+  target:{type:'number',value:'DEMO0001-001'},attachmentIds:[],attachDocx:false};
+
+test('read-only planning is separate from publication and can reuse a selected draft session',async t=>{
+  const calls=[];
+  const {ok,api}=await gui(t,{
+    sessionFactory:()=>({login:async()=>({authenticated:true})}),
+    targets:async()=>({books:[],drafts:[{expId,status:'draft'}]}),
+    publish:async options=>{
+      calls.push(options);
+      return options.previewOnly ? {previewOnly:true,saved:false,verified:false,add:['design']} : {verified:true};
+    }
+  });
+  const {revision}=await ok('import',paperBridgeDocx(),'bridge.docx');
+  const target={type:'draft',value:expId};
+  const request={...edit,target,revision,keepTargetMetadata:true,reuseExistingImages:true};
+  assert.equal((await api('preview-target',{...request,target:{type:'new',value:'2'}})).status,400);
+  assert.equal((await api('preview-target',{...request,revision:revision+1})).status,409);
+  assert.equal(calls.length,0);
+  assert.ok((await ok('preview-target',{...request,credentials,target:{type:'draft'}})).selectTarget);
+  const plan=await ok('preview-target',request);
+  assert.ok(plan.previewOnly && !plan.published);
+  assert.deepEqual(plan.report.add,['design']);
+  assert.equal(calls[0].previewOnly,true);
+  assert.equal(calls[0].keepTargetMetadata,true);
+  assert.equal(calls[0].reuseExistingImages,true);
+  const result=await ok('publish',request);
+  assert.ok(result.published);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].skipUnchanged,true);
+  assert.equal(calls[1].expId,calls[0].expId);
+  assert.equal(calls[1].authSession,calls[0].authSession);
+  assert.ok(!calls[1].previewOnly);
+});
+
+test('the workbench distinguishes matching readback without a save from a publication',async t=>{
+  const {ok}=await gui(t,{sessionFactory:()=>({login:async()=>({authenticated:true})}),publish:async options=>{
+    assert.equal(options.skipUnchanged,true);
+    return {verified:true,saved:false,unchanged:true};
+  }});
+  const {revision}=await ok('import',paperBridgeDocx(),'bridge.docx');
+  const result=await ok('publish',{...edit,credentials,revision});
+  assert.equal(result.published,false);
+  assert.equal(result.unchanged,true);
+  assert.equal(result.report.saved,false);
+});
+
+test('manual heading moves include subordinate contents, support reordering and escape text and captions',async t=>{
+  const {ok,api}=await gui(t);
+  const original=await ok('import',paperBridgeDocx(),'bridge.docx');
+  const moved=await ok('blocks/move',{blockId:'D1',section:'purpose',withChildren:true,revision:original.revision});
+  assert.equal(moved.blocks.designBlocks.length,0);
+  assert.deepEqual(moved.blocks.purposeBlocks.slice(-4).map(b=>b.id),['D1','D2','D3','D4']);
+  const up=await ok('blocks/move',{blockId:'D3',section:'purpose',direction:'up',revision:moved.revision});
+  assert.deepEqual(up.blocks.purposeBlocks.slice(-4).map(b=>b.id),['D1','D3','D2','D4']);
+  const down=await ok('blocks/move',{blockId:'D3',section:'purpose',direction:'down',revision:up.revision});
+  assert.deepEqual(down.blocks.purposeBlocks,moved.blocks.purposeBlocks);
+  const edited=await ok('blocks/edit',{blockId:'D2',text:'<b>纸桥</b>\n第二段',revision:down.revision});
+  assert.match(edited.bundle.purposeHtml,/&lt;b&gt;纸桥/);
+  assert.doesNotMatch(edited.bundle.purposeHtml,/<b>纸桥/);
+  const captioned=await ok('blocks/edit',{blockId:'D4',text:'原图 <纸桥>',revision:edited.revision});
+  assert.match(captioned.bundle.purposeHtml,/&lt;纸桥&gt;/);
+  assert.equal(captioned.blocks.purposeBlocks.at(-1).caption,'原图 <纸桥>');
+  assert.equal((await api('blocks/edit',{blockId:'D2',text:'stale',revision:moved.revision})).status,409);
+  const undo=await ok('bundle/undo',{revision:captioned.revision});
+  assert.deepEqual(undo.bundle,edited.bundle);
+});
+
+test('stream interruption exposes only checkpoint progress and can resume matching batches without resending completed text',async t=>{
+  const batches=[];
+  const model=http.createServer(async(req,res)=>{
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const input=JSON.parse(JSON.parse(Buffer.concat(chunks)).messages.at(-1).content);
+    batches.push(input.batch);
+    if (batches.length===2) return res.writeHead(400).end('private provider response');
+    const answer={design:input.items.filter(i=>i.sourceId).map(i=>i.sourceId)};
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}));
+  });
+  model.listen(0,'127.0.0.1');
+  await once(model,'listening');
+  t.after(()=>new Promise(resolve=>model.close(resolve)));
+  const {ok,api,origin,headers}=await gui(t);
+  const ai={baseUrl:'http://127.0.0.1:'+model.address().port,model:'paper',apiKey:'fictional-private-token'};
+  const load=async()=> (await fetch(origin+'/api/workbench',{headers})).json();
+  const run=async body=>{
+    const events=[];
+    for await(const event of ndjson(await api('organize-stream',{ai,mode:'structure',...body}))) events.push(event);
+    return events;
+  };
+  const text=Array.from({length:90},(_,i)=>'纸桥标记 '+i+' 号。').join('\n');
+  const initial=await ok('import-text',{text});
+  const interrupted=await run({revision:initial.revision});
+  assert.equal(interrupted.at(-1).type,'error');
+  assert.match(interrupted.at(-1).message,/HTTP 400/);
+  assert.doesNotMatch(JSON.stringify(interrupted),/private provider|fictional-private-token/);
+  const state=await load();
+  assert.deepEqual(state.resume,{mode:'structure',completedBatches:1,totalBatches:2});
+  assert.equal(state.blocks.designBlocks.length+state.blocks.procedureBlocks.length,90);
+  assert.equal(state.checkpoint,undefined);
+  const retry={mode:'structure',revision:state.revision,retry:true,resume:true};
+  for (const change of [{ai:{...ai,model:'different'}},{edits:edit},{supplementalNotes:'新要求'},{mode:'polish'},{routingOnly:true}]) {
+    assert.equal((await api('organize-stream',{ai,...retry,...change})).status,409);
+  }
+  assert.deepEqual(batches,[1,2]);
+  const done=(await run(retry)).at(-1);
+  assert.equal(done.type,'done');
+  assert.equal(done.resume,null);
+  assert.equal(done.blocks.designBlocks.length,90);
+  assert.equal(done.blocks.procedureBlocks.length,0);
+  assert.deepEqual(batches,[1,2,2]);
+  assert.deepEqual((await ok('bundle/undo',{revision:done.revision})).bundle,initial.bundle);
+  assert.equal((await api('organize-stream',{ai,...retry})).status,409);
+});
 
 test('stale move, undo and publish are rejected before any form edit or login across same-name imports', async t => {
   let logins = 0, writes = 0;

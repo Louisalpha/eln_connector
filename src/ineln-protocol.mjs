@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ACCEPT_LANGUAGE, assertPlugLoginEndpoint, createAuthSession, createCookieSession, DEFAULT_ELN_BASE, validatedOrigin } from './ineln-auth.mjs';
 import { extractReloadEditorHtml, htmlElements, parseHtml, parseExperimentViewResponse } from './ineln-view.mjs';
 import { emitLog, logBusinessCode, logResponseFields } from './runtime-logger.mjs';
+import { isEditorType } from './record-sections.mjs';
 export { parseExperimentViewResponse };
 
 export const MAX_TEMP_DATA_LENGTH = 9.5 * 1024 * 1024;
@@ -186,7 +187,10 @@ function checkBusiness(result, saving, finalDraft = false, expId) {
 
 // Return the raw resource URL; HTML writers escape it when constructing an attribute.
 export class DraftSaveUnconfirmedError extends Error {
-  constructor() { super('Draft save unconfirmed. Check the record before retrying.'); }
+  constructor(status) {
+    super('Draft save unconfirmed. Check the record before retrying.');
+    if (Number.isInteger(status) && status>=100 && status<=599) this.httpStatus=status;
+  }
 }
 
 export function checkDraftAcknowledgement(result, expId) {
@@ -257,9 +261,9 @@ async function saveRecovery(client, payload, onLog) {
     const seen = new Set();
     for (const module of state.modules) {
       if (!/^[1-9]\d*$/.test(module.relayId) || seen.has(module.relayId) ||
-          !['editor_data','upload_file_data','define_data'].includes(module.dataType)) throw new Error('Incomplete draft readback.');
+          !(isEditorType(module.dataType) || ['upload_file_data','define_data'].includes(module.dataType))) throw new Error('Incomplete draft readback.');
       seen.add(module.relayId);
-      if (module.dataType === 'editor_data') {
+      if (isEditorType(module.dataType)) {
         const { html } = await client.reloadModule(module.relayId, 0);
         if (!html.trim()) throw new Error('Incomplete editor readback.');
         const contents = extractReloadEditorHtml(html);
@@ -276,7 +280,7 @@ async function saveRecovery(client, payload, onLog) {
       evidence: source ? comparisonEvidence(source.contentHtml) : wire && comparisonEvidence({base_data:wire.base_data,module_data:wire.module_data}) };
   }
   const original = await snapshot();
-  const identity = modules => modules.map(({ relayId, dataType }) => [relayId, dataType]);
+  const identity = modules => modules.map(({ relayId, dataType }) => [relayId, isEditorType(dataType)?'editor_data':dataType]);
   if (!isDeepStrictEqual(identity(target.modules), identity(original.modules))) throw new Error('Unexpected draft module identity.');
   for (const [index, module] of target.modules.entries()) {
     if (module.dataType === 'upload_file_data') module.uploadedFiles = original.modules[index].uploadedFiles;
@@ -350,7 +354,10 @@ export function createInElnClient(options = {}) {
         return recover();
       }
       if (!response?.ok || response.redirected || (response.status >= 300 && response.status < 400)) {
-        if (savingDraft && (!response || response.status === 408 || response.status >= 500)) throw new DraftSaveUnconfirmedError();
+        if (savingDraft && (!response || response.status === 408 || response.status >= 500)) {
+          await response?.body?.cancel().catch(()=>{});
+          throw new DraftSaveUnconfirmedError(status);
+        }
         throw new Error('inELN HTTP request was not successful.');
       }
       if (response.url) {
@@ -363,7 +370,7 @@ export function createInElnClient(options = {}) {
       }
       let result;
       try { result = JSON.parse((await response.text()).replace(/^\uFEFF/, '').trim()); } catch {
-        if (savingDraft) throw new DraftSaveUnconfirmedError();
+        if (savingDraft) throw new DraftSaveUnconfirmedError(status);
         throw new Error('Invalid inELN JSON response.');
       }
       if (onLog) emitLog(onLog, 'info', 'eln.response', {route,status,durationMs:Date.now()-started,...responseSummary(result)});
@@ -396,11 +403,18 @@ export function createInElnClient(options = {}) {
     request,
     requestDraftRoute: (route, args) => checkedRequest(route, args, true),
     async imageMatches(value, bytes) {
+      return (await client.matchEditorImage(value,[{bytes}])).length > 0;
+    },
+    // Compare a same-origin image against all remaining local candidates in
+    // one streaming pass. A move between editors need not cause a new upload.
+    async matchEditorImage(value, candidates) {
       let reader;
       try {
         const url = new URL(safeImageUrl(value), base);
         if (url.origin !== base.origin || url.searchParams.has('r') ||
-            !/\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|avif|ico)$/i.test(url.pathname)) return false;
+            !/\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|avif|ico)$/i.test(url.pathname)) return [];
+        let matches = candidates.filter(item=>item.bytes?.length>0);
+        if (!matches.length) return [];
         await session.ensureLogin?.();
         const response = await fetchImpl(url.href, {
           method: 'GET', headers: { Cookie: session.headerFor(url) }, redirect: 'error', cache: 'no-store',
@@ -410,23 +424,24 @@ export function createInElnClient(options = {}) {
         if (response.status !== 200 || response.redirected || (response.url && new URL(response.url).origin !== base.origin) ||
             !/^(?:image\/|application\/octet-stream\b)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
           await response.body?.cancel();
-          return false;
+          return [];
         }
         reader = response.body.getReader();
-        const expected = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         let offset = 0;
         while (true) {
           const chunk = await reader.read();
-          if (chunk.done) return offset === bytes.length;
+          if (chunk.done) return matches.filter(({bytes})=>offset===bytes.length);
           const end = offset + chunk.value.length;
-          if (end > expected.length || !expected.subarray(offset, end).equals(chunk.value)) {
+          matches = matches.filter(({bytes})=>end<=bytes.byteLength &&
+            Buffer.from(bytes.buffer, bytes.byteOffset+offset, chunk.value.length).equals(chunk.value));
+          if (!matches.length) {
             await reader.cancel();
-            return false;
+            return [];
           }
           offset = end;
         }
       } catch {
-        return false;
+        return [];
       } finally {
         reader?.releaseLock();
       }

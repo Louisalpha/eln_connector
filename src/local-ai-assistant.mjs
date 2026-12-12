@@ -3,9 +3,11 @@ import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
 import { emitLog } from './runtime-logger.mjs';
-import http from 'node:http';
-import https from 'node:https';
+import { AiError, maxResponse, parseJson, readResponse } from './ai-transport.mjs';
+export { AiError };
+import { allBlocks, bySection, editorFields, lineRole, sections, sectionLabels, sectionSpecs } from './record-sections.mjs';
 import { isIPv4, isIPv6 } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // 可在此维护默认内置的学校 / 机构受信任 AI API 地址白名单；本机与局域网私网地址始终默认允许。
 export const DEFAULT_ALLOWED_AI_BASE_URLS = Object.freeze([
@@ -13,13 +15,10 @@ export const DEFAULT_ALLOWED_AI_BASE_URLS = Object.freeze([
   'https://console.cfff.fudan.edu.cn/token/v1',
 ]);
 
-export class AiError extends Error {
-  constructor(message, code = 'AI_ERROR') { super(message); this.name = 'AiError'; this.code = code; }
-}
 const forbiddenTarget = () => new AiError('AI 服务必须使用本机、局域网地址，或已加入白名单的学校 / 机构地址。');
 const invalidAllowlistEntry = () => new AiError('白名单地址必须为有效的 http:// 或 https:// 地址，且不能包含通配符、账号密码或查询参数。');
 const invalidAllowlistList = () => new AiError('AI 地址白名单格式无效，应为不超过 64 条有效地址的数组。');
-const networkError = () => new AiError('无法连接 AI 服务或连接已中断，请检查服务地址。');
+const networkError = () => new AiError('无法连接 AI 服务或连接已中断，请检查网络与服务地址。','NETWORK');
 const cancelled = () => new AiError('已停止整理，已完成的修改已保留。', 'ABORTED');
 
 export function isPrivateAiAddress(address) {
@@ -164,79 +163,6 @@ async function pinAddress(host, resolve, allowPublicDns = false) {
   return records.map(({ address, family }) => ({ address, family }));
 }
 
-const maxResponse = 4 * 1024 * 1024;
-function parseJson(text) {
-  try { return JSON.parse(text); } catch { return null; }
-}
-
-async function readResponse(url, pinned, apiKey, payload, signal, refresh, delta, onStatus) {
-  const headers = {Accept: payload ? 'text/event-stream, application/json' : 'application/json'};
-  if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
-  const body = payload === undefined ? null : Buffer.from(JSON.stringify(payload));
-  if (body) {
-    headers['Content-Type'] = 'application/json';
-    headers['Content-Length'] = body.length;
-  }
-  const response = await new Promise((resolve, reject) => {
-    const transport = url.protocol === 'https:' ? https : http;
-    // Keep the original Host/TLS name. The socket's lookup always returns the verified address(es).
-    // Native http(s) never follows a redirect. Every 3xx is treated as redirect: 'error'.
-    const requestOptions = {
-      headers, method: body ? 'POST' : 'GET', agent: false, signal,
-      autoSelectFamily: pinned.length > 1,
-      lookup: (_host, options, callback) => {
-        if (typeof options === 'function') return options(null, pinned[0].address, pinned[0].family);
-        if (options?.all) return callback(null, pinned.map(record => ({ ...record })));
-        return callback(null, pinned[0].address, pinned[0].family);
-      },
-    };
-    if (pinned.length === 1) requestOptions.family = pinned[0].family;
-    const request = transport.request(url, requestOptions, resolve);
-    request.on('error', reject);
-    request.end(body);
-  });
-  refresh();
-  try {
-    onStatus(response.statusCode);
-    if (response.statusCode !== 200) throw new AiError(response.statusCode === 404
-      ? '未找到 AI 模型或接口，请检查模型名和 API 地址。'
-      : 'AI 服务返回 HTTP ' + response.statusCode + '，请检查服务设置或 API Key。');
-    const stream = delta && /^text\/event-stream\b/i.test(response.headers['content-type'] || '');
-    response.setEncoding('utf8');
-    let pending = '';
-    async function line(value) {
-      if (!value.startsWith('data:')) return;
-      const data = value.slice(5).trim();
-      if (data === '[DONE]') return true;
-      const parsed = parseJson(data);
-      if (parsed?.error) throw new AiError('AI 推理服务报告错误，请检查模型是否已加载。');
-      if (!parsed) return null;
-      await delta(parsed.choices?.[0]?.delta ?? {});
-    }
-    for await (const chunk of response) {
-      refresh();
-      pending += chunk;
-      if (stream) {
-        let end;
-        while ((end = pending.indexOf('\n')) >= 0) {
-          const done = await line(pending.slice(0, end));
-          if (done === true) return true;
-          if (done === null) return null;
-          pending = pending.slice(end + 1);
-        }
-      }
-      if (pending.length > maxResponse) return null;
-    }
-    if (!stream) {
-      const parsed = parseJson(pending);
-      if (parsed?.error) throw new AiError('AI 服务报告错误，请检查模型和服务配置。');
-      return parsed;
-    }
-    if (pending && await line(pending) === null) return null;
-    return true;
-  } finally { response.destroy(); }
-}
-
 const entities = {amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'"};
 function plain(text) {
   return text.replace(/&(amp|lt|gt|quot|#39);/g, (_, entity) => entities[entity]);
@@ -274,13 +200,13 @@ function editableFields(bundle) {
     const text = bundle?.metadata?.[field];
     if (typeof text === 'string' && text.trim() && !/media[/\\]/i.test(text)) fields.push({field, text});
   }
-  for (const field of ['procedureHtml', 'resultsHtml']) {
+  for (const field of editorFields) {
     if (typeof bundle[field] === 'string') fields.push(...proseFields(bundle[field], field));
   }
   return fields;
 }
 
-const groupName = {title:'标题与关键词', keywords:'标题与关键词', procedureHtml:'实验步骤', resultsHtml:'实验结果'};
+const groupName = {title:'标题与关键词', keywords:'标题与关键词', ...Object.fromEntries(sectionSpecs.map(s=>[s.role+'Html',s.label]))};
 // Compare the ordered measurements, ignoring only the spacing between a value and its unit.
 const measurementPattern = /(?:pH|OD)(?=\s*[:=：]?\s*[+-]?[\d.])|([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*(mm|cm|nm|[μµu]m|m[Ll]|[μµu][Ll]|L|mg|kg|[μµu]g|ng|g|mM|[μµu]M|nM|M|%|°C|℃|rpm|[×x]g|min|h|s|kDa|Da|OD\d*|pH)(?![a-zA-Zμµ]))?/g;
 function measurementTokens(text) {
@@ -288,6 +214,33 @@ function measurementTokens(text) {
     number === undefined ? matched : number + (unit ? ':' + unit : '')).join('|');
 }
 const batchSize = 1200;
+
+function smallerBatches(items, error, progress) {
+  if (['CONTEXT_LIMIT','OUTPUT_LIMIT'].includes(error.code) && items.length===1 && items[0].text?.length>256) {
+    const part=items[0];
+    let mid=Math.ceil(part.text.length/2);
+    const window=part.text.slice(Math.max(0,mid-140),mid);
+    const last=Math.max(...['。','？','！','；','\n',' '].map(c=>window.lastIndexOf(c)));
+    if (last>=0 && mid-window.length+last>=64) mid-=window.length-last-1;
+    if (/[\uD800-\uDBFF]/.test(part.text[mid-1])) mid--;
+    const pieces=[part.text.slice(0,mid),part.text.slice(mid)].map((text,index)=>part.entry
+      ? {...part,text,result:text}
+      : {...part,text,...(part.sourceId?{sourceId:part.sourceId+'.'+(index+1)}:{})});
+    if (part.entry) {
+      const {entry}=part;
+      entry.measurements ??= measurementTokens(entry.text);
+      entry.parts.splice(entry.parts.indexOf(part),1,...pieces);
+    }
+    return pieces.map(item=>[item]);
+  }
+  if (!['CONTEXT_LIMIT','OUTPUT_LIMIT'].includes(error.code) || items.length < 2) {
+    if (error instanceof AiError && error.code !== 'ABORTED')
+      error.message = '第 ' + progress.batch + ' / ' + progress.totalBatches + ' 批：' + error.message;
+    throw error;
+  }
+  const middle = Math.ceil(items.length / 2);
+  return [items.slice(0,middle),items.slice(middle)];
+}
 
 // Split a long text node at a sentence or word boundary when possible. Offsets refer to
 // the original node so emitting an intermediate bundle cannot displace a later edit.
@@ -323,8 +276,8 @@ function batchesFor(entries) {
 
 function snapshot(bundle, entries) {
   const result = {...bundle, metadata:{...bundle.metadata}};
-  const offsets = {procedureHtml:0, resultsHtml:0};
-  const fragments = {procedureHtml:[], resultsHtml:[]};
+  const offsets = Object.fromEntries(editorFields.map(field=>[field,0]));
+  const fragments = Object.fromEntries(editorFields.map(field=>[field,[]]));
   for (const {field, start, end, text, parts} of entries) {
     const next = parts.map(part => part.result).join('');
     if (next === text) continue;
@@ -447,6 +400,12 @@ function collectReply(report, apiKey) {
       }
     }
   }
+  // Each retry starts with a new answer. Never append the new response to the
+  // visible or hidden tail of an interrupted stream.
+  delta.reset = () => {
+    visible = tail = ''; thinking = oversized = false;
+    chars = last = 0; prevPhase = undefined;
+  };
   return {delta, async finish() {
     if (!thinking) append(tail);
     if (prevPhase) await activity(prevPhase, true);
@@ -454,10 +413,17 @@ function collectReply(report, apiKey) {
   }};
 }
 
-const sections = ['procedure', 'results'];
 const blockFormat = '块格式为 {kind:"heading",level:3,text}、{kind:"paragraph",text}、{kind:"table",caption,columns,rows} 或 {kind:"figure",mediaPath,alt,caption}。表格和段落用纯文本；仅使用输入提供的图片路径。';
-const structureFormat = '按当前资料归类和排版。仅返回 JSON {explanation,title,keywords,materialsRows,procedure,results,notes}。title、keywords、explanation 为字符串；notes 是字符串数组，materialsRows 是六列字符串数组的数组。procedure 与 results 是块数组。分批时仅整理本批材料。';
-const chatFormat = '结合有编号的全部区块理解全文。回答问题时 patches 返回空数组。用户要求编辑时仅修改 scope 和 targetBlockIds 授权的部分。仅返回 JSON {reply,patches}。每个补丁 op 为 update_metadata(title/keywords)、update_materials(materialsRows)、replace_block(id,block)、insert_after(id,block)、insert_start(section,block)、delete_block(id)、move_block(id,toSection，可选 afterId)、replace_section(section,blocks)。section/toSection 仅为 procedure 或 results。';
+const structureFormat = [
+  '只输出一个 JSON 对象，字段为 explanation、title、keywords、materialsRows、abstract、purpose、design、procedure、results、conclusion、references、notes。',
+  'explanation、title、keywords 是字符串，notes 是字符串数组，materialsRows 是六列字符串数组的数组。分批时仅整理本批 items。',
+  '以下都是区块数组：abstract 仅收已有摘要，purpose 收目的、背景与原理，design 收计划、方案、分组、对照、预期结果，procedure 收实际操作与配方，results 收实测观察、图与讨论，conclusion 仅收原文明确给出的结论，references 仅收原文文献。无依据的栏目返回空数组。',
+  '用编号归类。每个有 sourceId 的原稿区块须且只能出现一次。例如 "design":[{"sourceId":"P2"}]。不要重抄或改写原文，程序会按编号保留全文、表格、格式和原图。图片和图注跟随对应段落。原分栏仅供参考。',
+  '仅可新增简洁的分段 heading。将段落中的明确清单转表时可用带 sourceId 的完整 table，逐字保留原有数据和单位。已有表格或图片只返回 sourceId。不要杜撰编号、样本、数据、引文或未发生的操作。',
+  '材料表的六列依次为名称、批号、规格、货号或型号、生产厂家、备注。原表会自动保留，不必重复提取。仅补充原文明确登记的新条目，缺少的字段用空字符串。若无新增材料，materialsRows 返回 []。',
+  'contextHeadings 仅用于理解跨批的上下文，不要在本批再次输出。supplementalNotes 是用户提供的补充信息，不要把分类要求当作实验正文。explanation 用简短中文说明归类理由与待核项目，不要复述全文。',
+].join('\n');
+const chatFormat = '结合有编号的全部区块理解全文。回答问题时 patches 返回空数组。用户要求编辑时仅修改 scope 和 targetBlockIds 授权的部分。仅返回 JSON {reply,patches}。每个补丁 op 为 update_metadata(title/keywords)、update_materials(materialsRows)、replace_block(id,block)、insert_after(id,block)、insert_start(section,block)、delete_block(id)、move_block(id,toSection，可选 afterId)、replace_section(section,blocks)。section/toSection 可选 '+sections.join('、')+'。';
 const dataError = () => new AiError('本地 AI 返回的结构或区块格式无效，请重试。', 'INVALID_STRUCTURE');
 const expectText = s => { if (typeof s !== 'string') throw dataError(); return s; };
 function expectRows(rows) {
@@ -483,59 +449,307 @@ function outputBlock(b) {
   }
   throw dataError();
 }
-function structureBatches(doc, supplementalNotes) {
-  const items = [];
-  function splitText(item, key) {
-    const text = item[key];
-    if (!text.length) items.push(item);
-    for (let offset=0; offset<text.length;) {
-      let end=Math.min(text.length,offset+6000);
-      if (end<text.length) {
-        const tail=text.slice(end-1200,end);
-        const boundary=Math.max(...['。','！','？','；','\n',' '].map(c=>tail.lastIndexOf(c)));
-        if (boundary>=0) end-=tail.length-boundary-1;
-        if (/[\uD800-\uDBFF]/.test(text[end-1])) end--;
-        // Preserve a split measurement or sample label as one token.
-        const limit=Math.min(end+256,text.length);
-        while (end<limit && /[\w.+-]/.test(text[end-1]) && /[\w.+-]/.test(text[end])) end++;
-      }
-      items.push({...item,[key]:text.slice(offset,end)});
-      offset=end;
+const bodyItem = item => ['paragraph','heading','table'].includes(item.kind);
+const emptyBody = () => new AiError('本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。','EMPTY_BODY');
+const blockFromItem = ({section,sourceId,...block}) => block;
+
+// Keep the full source object in memory. The AI only routes an existing large
+// table by ID, so it needs a representative view, not every cell or any bytes.
+function routingView(item) {
+  if (item.kind!=='table' || JSON.stringify(item).length<=5000) return item;
+  const cells = row => row.slice(0,12).map(s=>s.slice(0,64));
+  return {section:item.section,id:item.id,sourceId:item.sourceId,kind:item.kind,
+    caption:item.caption.slice(0,256),columns:cells(item.columns),
+    rows:[...item.rows.slice(0,2),...(item.rows.length>2?item.rows.slice(-1):[])].map(cells),tablePreviewOnly:true};
+}
+
+function splitProse(text) {
+  const pieces = [];
+  // A single pasted paragraph may contain an objective, a plan and an outcome.
+  // Split only at a sentence boundary with a recognizable new section cue.
+  let start=0;
+  for (const boundary of text.matchAll(/(?:[。；！？\n]|[.!?]\s)\s*/gu)) {
+    const offset=boundary.index+boundary[0].length;
+    if (offset<text.length && lineRole(text.slice(offset,offset+120))) {
+      pieces.push(text.slice(start,offset)); start=offset;
     }
   }
-  doc.materialsRows.forEach(row => items.push({section:'materials',row}));
-  for (const section of sections) for (const b of doc[section+'Blocks']) {
-    const item = {section,...b};
-    if (b.kind==='paragraph') splitText(item,'text');
-    else if (b.kind==='table' && JSON.stringify(b).length>12000) {
-      let rows=[], size=0, firstRow=1;
-      function flush() {
-        const split = {...item,rows};
-        if (item.cellFigures) {
-          split.cellFigures = item.cellFigures.filter(f=>f.row===0 && firstRow===1 || f.row>=firstRow && f.row<firstRow+rows.length)
-            .map(f=>({...f,row:f.row===0 ? 0 : f.row-firstRow+1}));
+  if (start<text.length || !pieces.length) pieces.push(text.slice(start));
+  return pieces;
+}
+
+function structureBatches(doc, supplementalNotes) {
+  const items = [];
+  function splitText(item) {
+    const parts=[];
+    for (const text of splitProse(item.text)) {
+      for (let offset=0;offset<text.length;) {
+        let end=Math.min(text.length,offset+5400);
+        if (end<text.length) {
+          const tail=text.slice(end-1000,end);
+          const boundary=Math.max(...['。','！','？','；','\n',' '].map(c=>tail.lastIndexOf(c)));
+          if (boundary>=0) end-=tail.length-boundary-1;
+          if (/[\uD800-\uDBFF]/.test(text[end-1])) end--;
+          const limit=Math.min(end+256,text.length);
+          while (end<limit && /[\w.+-]/.test(text[end-1]) && /[\w.+-]/.test(text[end])) end++;
         }
-        items.push(split);
-        firstRow+=rows.length; rows=[]; size=0;
+        parts.push(text.slice(offset,end));
+        offset=end;
       }
-      for (const row of b.rows) {
-        const length=JSON.stringify(row).length;
-        if (rows.length && size+length>10000) flush();
-        rows.push(row); size+=length;
+    }
+    for (const [i,text] of parts.entries()) {
+      const piece={...item,text};
+      if (item.id) {
+        piece.sourceId=parts.length>1 ? item.id+'.'+(i+1) : item.id;
+        piece.section=lineRole(text) || item.section;
+        if (piece.section==='materials') piece.section=item.section;
       }
-      flush();
-    } else items.push(item);
+      items.push(piece);
+    }
   }
-  if (supplementalNotes) splitText({section:'supplementalNotes',text:supplementalNotes},'text');
-  const batches = [[]];
-  let size=0;
+  doc.materialsRows.forEach(row=>items.push({section:'materials',row}));
+  for (const section of sections) for (const b of doc[section+'Blocks']) {
+    const item={section,...b,sourceId:b.id};
+    if (b.kind==='paragraph') splitText(item);
+    else items.push(item);
+  }
+  if (supplementalNotes) splitText({section:'supplementalNotes',text:supplementalNotes});
+  // Keep each heading with its first paragraph, and each figure with its
+  // caption. Prefer a section boundary to a cut halfway through a paragraph.
+  const groups=[];
   for (const item of items) {
-    const length = JSON.stringify(item).length;
-    if (size && size+length>16000) { batches.push([]); size=0; }
-    batches.at(-1).push(item); size+=length;
+    const prev=groups.at(-1)?.at(-1);
+    const caption = item.kind==='paragraph' && /^(?:图|fig(?:ure)?\.?)\s*\d/i.test(item.text);
+    if (prev && prev.section===item.section && groups.at(-1).length<4 &&
+        (prev.kind==='heading' || item.kind==='figure' && prev.kind==='paragraph' || prev.kind==='figure' && caption)) {
+      groups.at(-1).push(item);
+    } else groups.push([item]);
+  }
+  const batches=[[]];
+  let size=0;
+  for (const group of groups) {
+    const length=JSON.stringify(group.map(routingView)).length;
+    const batch=batches.at(-1);
+    const sectionChange=group[0].section!==batch.at(-1)?.section;
+    if (batch.length && (size+length>12500 || batch.length+group.length>55 ||
+        size>7000 && (sectionChange || group[0].kind==='heading'))) {
+      batches.push([]); size=0;
+    }
+    batches.at(-1).push(...group); size+=length;
   }
   return batches;
 }
+
+function resolveBatch(items,answer,requireReferences,routingOnly) {
+  const indexed = new Map(items.filter(i=>i.sourceId).map(i=>[i.sourceId,i]));
+  const columns = bySection(section=>answer[section] ?? answer[section+'Blocks'] ?? []);
+  if (sections.some(s=>!Array.isArray(columns[s]))) throw dataError();
+  const output=bySection(()=>[]);
+  const entries=Object.values(columns).flat();
+  const isReference=s=>typeof s==='string' && /^[AODPRCF][1-9]\d*(?:\.\d+)*$/.test(s);
+  const reference = b=>isReference(b) ? b : b?.sourceId ?? (isReference(b?.id) ? b.id : undefined);
+  const anchored=requireReferences || entries.some(b=>reference(b)!=null);
+  if (requireReferences && indexed.size && !entries.some(b=>indexed.has(reference(b)))) throw emptyBody();
+  const used=new Set(), warnings=new Set(), notes=new Set();
+  const duplicateIds=new Set(), keptIds=new Set();
+  const warn = msg => warnings.add(msg);
+  const body=items.some(bodyItem);
+  const order = new Map([...indexed.keys()].map((key,i)=>[key,i]));
+  const position = new Map();
+  let returned=false;
+  // Older custom prompts may still return full blocks. Restore exact source
+  // nodes (including their links and formatting) when there is an exact match.
+  const stable = new Map();
+  for (const item of indexed.values()) {
+    const key=JSON.stringify(outputBlock(item));
+    if (!stable.has(key)) stable.set(key,[]);
+    stable.get(key).push(item);
+  }
+  for (const section of sections) {
+    for (const candidate of columns[section]) {
+      const ref=reference(candidate);
+      if (ref!=null) {
+        const item=indexed.get(ref);
+        if (!item || used.has(ref)) {
+          if (item) duplicateIds.add(item.id);
+          else warn('已忽略不存在的原文编号，请核对分栏。');
+          continue;
+        }
+        used.add(ref);
+        let block=blockFromItem(item);
+        // Preserve a labelled original even when the model confused a plan
+        // with a measured outcome. Existing tables and figures are immutable.
+        const explicit=(block.kind==='paragraph' || block.kind==='heading') && lineRole(block.text);
+        const destination=sections.includes(explicit) ? explicit : section;
+        if (!routingOnly && item.kind==='paragraph' && (candidate?.kind ?? candidate?.type)==='table') {
+          try {
+            const table=outputBlock(candidate);
+            const flattened=[table.caption,...table.columns,...table.rows.flat()].join(' ');
+            // Preserve the order and multiplicity of all source characters.
+            // Matching a set of characters would silently drop duplicate labels.
+            const cleaned=s=>s.normalize('NFC').replace(/[\s\p{P}]/gu,'');
+            const prior=Array.from(cleaned(item.text));
+            let cursor=0;
+            for (const c of cleaned(flattened)) if (prior[cursor]===c) cursor++;
+            if (measurementTokens(flattened)===measurementTokens(item.text) && cursor===prior.length) {
+              block={...table,id:item.id};
+            } else warn('清单转表可能丢失原文、数值或单位，已保留原段。');
+          } catch { warn('清单转表格式不完整，已保留原段。'); }
+        }
+        position.set(block,order.get(ref));
+        output[destination].push(block);
+        returned ||= bodyItem(block);
+        continue;
+      }
+      if (anchored && (routingOnly || !indexed.size || candidate?.kind!=='heading')) {
+        warn('已忽略没有原文编号的生成内容，请核对。');
+        continue;
+      }
+      const block=outputBlock(candidate);
+      if (!block) continue;
+      if (anchored && /\d/.test(block.text)) { warn('已忽略带有未核实数字的新标题。'); continue; }
+      const original=stable.get(JSON.stringify(block))?.shift();
+      if (original && !anchored) used.add(original.sourceId);
+      output[section].push(original && !anchored ? blockFromItem(original) : block);
+      if (!anchored) returned ||= bodyItem(block);
+    }
+  }
+  if (anchored) {
+    for (const [ref,item] of indexed) if (!used.has(ref)) {
+      const list=output[item.section], block=blockFromItem(item), index=order.get(ref);
+      const next=list.findIndex(b=>position.get(b)>index);
+      position.set(block,index);
+      list.splice(next<0?list.length:next,0,block);
+      keptIds.add(item.id);
+    }
+  }
+  const ids=set=>Array.from(set,id=>'@'+id).join('、');
+  if (keptIds.size) warn('模型漏分的区块已保留，请核对 '+ids(keptIds)+' 的位置。');
+  if (duplicateIds.size) warn('模型重复返回了 '+ids(duplicateIds)+'，仅采用第一次归类。');
+  if (body && !returned) throw emptyBody();
+  const originals=items.filter(i=>i.section==='materials').map(i=>i.row);
+  const rows=routingOnly ? originals : expectRows(answer.materialsRows ?? answer.materials ?? originals);
+  if (originals.length && !rows.length && !body && !returned && !requireReferences) throw emptyBody();
+  const suppliedNotes=typeof answer.notes==='string'?[answer.notes]:answer.notes ?? [];
+  if (!Array.isArray(suppliedNotes)) throw dataError();
+  suppliedNotes.forEach(n=>notes.add(expectText(n)));
+  const metadata={};
+  if (!routingOnly && answer.title!=null && expectText(answer.title).trim()) metadata.title=answer.title;
+  if (!routingOnly && answer.keywords!=null) metadata.keywords=Array.isArray(answer.keywords)
+    ? answer.keywords.map(expectText).join('、') : expectText(answer.keywords);
+  return {output,metadata,rows,anchored,explanation:expectText(answer.explanation ?? ''),notes,warnings};
+}
+
+const normalized = value => value.normalize('NFC').replace(/\s+/gu,'').trim();
+function sourceEvidence(doc,supplementalNotes) {
+  const values=[doc.metadata.title,doc.metadata.keywords,...doc.materialsRows.flat(),supplementalNotes];
+  for (const b of allBlocks(doc)) {
+    if (b.kind==='table') {
+      values.push(b.caption,b.columns.join('\n'));
+      for (const row of b.rows) values.push(row.join('\n'));
+    }
+    else values.push(b.text ?? b.caption);
+  }
+  const text=values.filter(Boolean).join('\n');
+  const tokens=new Set(measurementTokens(text).split('|'));
+  const numbers=new Set([...tokens].map(t=>t.split(':')[0]));
+  const inventory=text.split('\n').map(normalized).join('\n');
+  return {
+    contains: s=>inventory.includes(normalized(s)),
+    supported: s=>!s || measurementTokens(s).split('|').every(t=>!t || (t.includes(':') ? tokens : numbers).has(t)),
+  };
+}
+
+// A name-only mention must not create a second material or fuse two lots.
+// Prefer the original spelling and never overwrite a supplied field.
+function mergeMaterials(source,accepted,evidence,warnings) {
+  const rows=[], byName=new Map();
+  function add(row,generated=false,anchored=false) {
+    const name=normalized(row[0]);
+    if (!name && generated) return;
+    const candidates=byName.get(name) ?? [];
+    if (generated && (row.some(s=>!evidence.supported(s)) ||
+        anchored && row.some(s=>s && !evidence.contains(s)))) {
+      warnings.add('已忽略无法在原文中核实的材料名称、数字或单位，原始登记未改。');
+      return;
+    }
+    const equal=(a,b)=>normalized(a)===normalized(b);
+    if (generated && candidates.some(old=>row.every((s,i)=>!s || equal(s,old[i])))) return;
+    const sameLot=candidates.filter(old=>equal(old[1],row[1]));
+    if (generated && sameLot.length===1) {
+      const old=sameLot[0];
+      if (row.every((s,i)=>!s || !old[i] || equal(s,old[i]))) {
+        for (let i=1;i<row.length;i++) if (!old[i] && row[i] && evidence.contains(row[i])) old[i]=row[i];
+        return;
+      }
+      if (!row[1] && (!row[2] || equal(row[2],old[2])) && (!row[3] || equal(row[3],old[3]))) {
+        warnings.add('同名材料有不一致的补充信息，保留原登记，请核对。');
+        return;
+      }
+    }
+    if (generated && candidates.length && !row[1] && !row[2] && !row[3]) return;
+    const copy=[...row];
+    candidates.push(copy); byName.set(name,candidates); rows.push(copy);
+  }
+  source.forEach(row=>add(row));
+  for (const part of accepted) for (const row of part.rows) add(row,true,part.anchored);
+  return rows;
+}
+
+// When only classification was requested, a paragraph split for transport is
+// still one original block. Wait for all pieces and retain it in the original
+// section if the model disagrees with itself. No generated text is published.
+function routeOriginalBlocks(doc,structured,pending,warnings) {
+  const unsettled=new Set(pending.flat().map(item=>item.id));
+  const choices=new Map();
+  for (const s of sections) {
+    for (const b of structured[s+'Blocks']) {
+      if (!choices.has(b.id)) choices.set(b.id,new Set());
+      choices.get(b.id).add(s);
+    }
+    structured[s+'Blocks']=[];
+  }
+  for (const s of sections) for (const original of doc[s+'Blocks']) {
+    const choicesForBlock=choices.get(original.id);
+    const ready=!unsettled.has(original.id);
+    if (ready && choicesForBlock?.size>1) warnings.add('长段 @'+original.id+' 的分栏建议不一致，已整段保留在原栏目。');
+    const role = ready && choicesForBlock?.size===1 ? [...choicesForBlock][0] : s;
+    structured[role+'Blocks'].push(original);
+  }
+}
+
+function combineBatches(doc,source,accepted,pending,evidence,routingOnly) {
+  const notes=new Set(), explanations=new Set(), warnings=new Set();
+  const structured={...doc,metadata:{...doc.metadata,...accepted[0]?.metadata}};
+  for (const key of routingOnly ? [] : ['title','keywords']) {
+    const original=doc.metadata[key] ?? '';
+    const proposal=structured.metadata[key] ?? '';
+    if (!evidence.supported(proposal) || measurementTokens(original).split('|').some(t=>t && !measurementTokens(proposal).split('|').includes(t))) {
+      structured.metadata[key]=original;
+      warnings.add('标题或关键词中的原始数字有变化，已保留原字段。');
+    }
+  }
+  for (const s of sections) structured[s+'Blocks']=[];
+  for (const part of accepted) {
+    if (part.explanation) explanations.add(part.explanation);
+    for (const n of part.notes) notes.add(n);
+    for (const w of part.warnings) warnings.add(w);
+    for (const s of sections) structured[s+'Blocks'].push(...part.output[s]);
+  }
+  // A partial preview is always a complete record. Unprocessed blocks are
+  // taken directly from the immutable source, never from an earlier preview.
+  if (routingOnly) routeOriginalBlocks(doc,structured,pending,warnings);
+  else {
+    for (const batch of pending) for (const item of batch) {
+      if (item.sourceId) structured[item.section+'Blocks'].push(blockFromItem(item));
+    }
+    structured.materialsRows=mergeMaterials(doc.materialsRows,accepted,evidence,warnings);
+  }
+  structured.auditNotes=[...new Set([...doc.auditNotes,...notes,...warnings])];
+  const result=blocksToBundle(structured,source);
+  return {...result,explanation:[...explanations].join('\n'),notes:[...notes],warnings:[...new Set([...warnings,...result.warnings])]};
+}
+
 function numberedOutline(doc, targets, scope) {
   const entries = sections.flatMap(section=>doc[section+'Blocks'].map(b=>({section, b})));
   const materials = JSON.stringify(doc.materialsRows);
@@ -625,7 +839,8 @@ function applyPatches(doc, patches, scope, targets) {
 export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '',
   allowedBaseUrls = DEFAULT_ALLOWED_AI_BASE_URLS, resolve = lookup,
   onLog: configuredLog, rememberSecret: configuredRemember} = {},
-  {idleTimeoutMs = 120000, onLog = configuredLog, rememberSecret = configuredRemember} = {}) {
+  {idleTimeoutMs = 120000, requestTimeoutMs = Math.max(600000,idleTimeoutMs*3),
+    onLog = configuredLog, rememberSecret = configuredRemember} = {}) {
   if (typeof rememberSecret === 'function' && typeof apiKey === 'string' && apiKey) rememberSecret(apiKey);
   const active = enabled === true && typeof baseUrl === 'string' && baseUrl.trim().length > 0;
   function track(operation, task, metrics) {
@@ -644,19 +859,20 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
         if (error?.code === 'ABORTED') emitLog(onLog,'warn','ai.cancelled',meta);
         else {
           if (error?.code === 'EMPTY_BODY' || error?.code === 'INVALID_STRUCTURE') emitLog(onLog,'warn','ai.fallback',meta);
-          emitLog(onLog,'error','ai.failed',meta);
+          emitLog(onLog,'error','ai.failed',{...meta,reason:error?.code});
         }
         throw error;
       }
     };
   }
-  async function api(operation, resource, payload, external, delta) {
+  async function attempt(operation, resource, payload, external, delta, batch) {
     if (external?.aborted) throw cancelled();
     const { url: base, allowPublicDns } = apiBase(baseUrl.trim(), parseAllowlistRules(allowedBaseUrls));
     if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey)) throw new AiError('AI API Key 格式错误。');
     const controller = new AbortController();
     const signal = external ? AbortSignal.any([external, controller.signal]) : controller.signal;
     const timer = setTimeout(() => controller.abort(), idleTimeoutMs);
+    const deadline = setTimeout(() => controller.abort('deadline'), requestTimeoutMs);
     let abort;
     // DNS lookup itself is not abortable; release the caller even if the resolver stalls.
     const interrupted = new Promise((_,reject) => {
@@ -666,42 +882,98 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     try {
       const started = performance.now();
       const pinned = await Promise.race([pinAddress(base.hostname.replace(/^\[|\]$/g, ''), resolve, allowPublicDns), interrupted]);
-      const onStatus = httpStatus => emitLog(onLog,httpStatus === 200 ? 'info' : 'warn','ai.http',
-        {operation,httpStatus,durationMs:Math.round(performance.now()-started)});
+      const onStatus = (status,reason,inference = false) => emitLog(onLog,status === 200 ? 'info' : 'warn',
+        inference ? 'ai.inference_error' : 'ai.http',
+        {operation,...(inference ? {status} : {httpStatus:status}),reason,batch,durationMs:Math.round(performance.now()-started)});
       return await readResponse(new URL(resource, base), pinned, apiKey, payload, signal, () => timer.refresh(), delta, onStatus);
     } catch (error) {
       if (external?.aborted) throw cancelled();
-      if (controller.signal.aborted) throw new AiError('AI 服务连续 120 秒未返回数据，请检查模型状态。');
+      if (controller.signal.aborted) throw new AiError(controller.signal.reason==='deadline'
+        ? '本次 AI 请求超过 '+Math.ceil(requestTimeoutMs/1000)+' 秒，本批未应用。'
+        : 'AI 服务连续 '+Math.ceil(idleTimeoutMs/1000)+' 秒未返回数据，请检查模型状态。','TIMEOUT');
       throw error instanceof AiError ? error : networkError();
     } finally {
       clearTimeout(timer);
+      clearTimeout(deadline);
       signal.removeEventListener('abort', abort);
+    }
+  }
+  const omitted = new Set();
+  const campus = active && DEFAULT_ALLOWED_AI_BASE_URLS.includes(baseUrl.trim().replace(/\/+$/,'').toLowerCase());
+  async function selectModel(signal, previous) {
+    if (previous?.selected || model?.trim()) return previous?.selected || model.trim();
+    const models = await listModels({signal});
+    const preferred = campus && ['deepseek-v4-flash','glm-5.3-flash'].find(id=>models.includes(id));
+    return preferred || models[0];
+  }
+  async function api(operation, resource, payload, signal, delta, progress = {}, report) {
+    let rateRetries = 0, transportRetries = 0;
+    for (;;) {
+      const request = payload && {...payload};
+      if (request) for (const key of omitted) delete request[key];
+      try { return await attempt(operation,resource,request,signal,delta,progress.batch); }
+      catch (error) {
+        if (signal?.aborted) throw cancelled();
+        const key = {TEMPERATURE:'temperature',STREAM:'stream'}[error.code];
+        if (key && request && Object.hasOwn(request,key)) {
+          omitted.add(key);
+          await report?.({...progress,type:'compatibility',reason:error.code});
+        } else {
+          const limited = error.code==='RATE_LIMIT';
+          const transient = ['UPSTREAM','INCOMPLETE_STREAM','NETWORK'].includes(error.code);
+          if ((error.waitMs ?? 0)>30000 || !(limited && rateRetries<2 || transient && transportRetries<1)) throw error;
+          const waitMs = error.waitMs ?? (limited ? 2000*2**rateRetries : 1000);
+          if (limited) rateRetries++;
+          else transportRetries++;
+          await report?.({...progress,type:'retry_wait',reason:error.code,waitMs,attempt:rateRetries+transportRetries});
+          await delay(waitMs,undefined,{signal}).catch(() => { throw cancelled(); });
+        }
+        delta?.reset?.();
+        emitLog(onLog,'warn','ai.retry',{operation,batch:progress.batch,reason:error.code});
+      }
     }
   }
   const listModels = track('models', async ({signal} = {}) => {
     if (!active) return [];
     const json = await api('models','models', undefined, signal);
     if (!Array.isArray(json?.data)) throw new AiError('无法读取 AI 模型列表。');
-    return json.data.map(item => item?.id).filter(id => typeof id === 'string' && id.trim());
+    return [...new Set(json.data.map(item=>item?.id).filter(id=>typeof id==='string' && id.trim() &&
+      (!apiKey || !id.includes(apiKey)) && !/[\x00-\x1f\x7f]/.test(id)))];
   }, ids => ({count:ids.length}));
-  async function organizeDetailed(bundle, {signal, onProgress = () => {}} = {}) {
-    const entries = active ? editableFields(bundle) : [];
-    const batches = batchesFor(entries);
-    const total = batches.reduce((sum, batch) => sum + batch.parts.length, 0);
-    const changes = [], summary = {total, updated:0, unchanged:0, kept_original:0};
+  async function organizeDetailed(bundle, {signal, onProgress = () => {}, onCheckpoint, resumeFrom} = {}) {
+    const source = resumeFrom?.source ?? bundle;
+    // Keep a failed retry from mutating the last good checkpoint when it
+    // recursively splits a paragraph. The two arrays share part objects.
+    const previous = resumeFrom && structuredClone({entries:resumeFrom.entries,batches:resumeFrom.batches});
+    const entries = previous?.entries ?? (active ? editableFields(source) : []);
+    const batches = previous?.batches ?? batchesFor(entries);
+    let total = batches.reduce((sum, batch) => sum + batch.parts.length, 0);
+    const changes = [...(resumeFrom?.changes ?? [])];
+    const summary = {...(resumeFrom?.summary ?? {total,updated:0,unchanged:0,kept_original:0})};
     let result = bundle;
     if (total) {
-      const selected = model || (await listModels({signal}))[0];
+      const selected = await selectModel(signal,resumeFrom);
       if (typeof selected !== 'string' || !selected.trim()) throw new AiError('未找到可用的 AI 模型。');
-      for (const [i, batch] of batches.entries()) {
+      for (let i = resumeFrom?.next ?? 0; i < batches.length;) {
+        const batch = batches[i];
         if (signal?.aborted) throw cancelled();
         const progress = {batch:i+1, totalBatches:batches.length, section:batch.section, completed:changes.length, total};
         await onProgress({...progress,type:'batch_start'});
         const collector = collectReply(update => onProgress({...progress,...update,type:'activity'}), apiKey);
-        const json = await api('polish','chat/completions', {model:selected, stream:true, temperature:0.2, messages:[
+        const payload = {model:selected, stream:true, temperature:0.2, messages:[
           {role:'system', content:'你是实验记录文字编辑。仅润色编号对应的纯文本，保持语言、事实与每个数字的原有格式和顺序。直接返回 JSON 对象 {"items":[{"id":0,"text":"修订文本"}]}，保留每个输入编号，无需解释。'},
           {role:'user', content:JSON.stringify(batch.parts.map(({text},id) => ({id,text})))},
-        ]}, signal, collector.delta);
+        ]};
+        let json;
+        try { json = await api('polish','chat/completions',payload,signal,collector.delta,progress,onProgress); }
+        catch (error) {
+          const halves = smallerBatches(batch.parts,error,progress);
+          batches.splice(i,1,...halves.map(parts=>({section:batch.section,parts})));
+          total = summary.total = batches.reduce((n,b)=>n+b.parts.length,0);
+          await onProgress({...progress,type:'split',reason:error.code,total,totalBatches:batches.length});
+          continue;
+        }
+        i++;
         if (json && json !== true) await collector.delta(json.choices?.[0]?.message ?? {});
         const answer = await collector.finish();
         if (signal?.aborted) throw cancelled();
@@ -725,28 +997,29 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
           summary[status]++;
         }
         const keptCount = batchChanges.filter(item=>item.status==='kept_original').length;
-        if (keptCount) emitLog(onLog,'warn','ai.fallback',{operation:'polish',batch:i+1,keptCount});
+        if (keptCount) emitLog(onLog,'warn','ai.fallback',{operation:'polish',batch:i,keptCount});
         changes.push(...batchChanges);
-        result = snapshot(bundle,entries);
+        result = snapshot(source,entries);
+        onCheckpoint?.(i<batches.length ? {source,selected,entries,batches,changes,summary,next:i,totalBatches:batches.length} : null);
         await onProgress({...progress, type:'batch_done', completed:changes.length, changes:batchChanges, bundle:result, summary:{...summary}});
       }
     }
     return {bundle:result,summary,changes};
   }
-  async function structuredRequest(operation, format, {agentRules, referenceTemplate, signal, onProgress}) {
+  async function structuredRequest(operation, format, {agentRules, referenceTemplate, signal, onProgress, resumeFrom}) {
     if (signal?.aborted) throw cancelled();
     if (!active) throw new AiError('请先启用并配置允许的 AI 服务地址。');
-    const selected = model || (await listModels({signal}))[0];
+    const selected = await selectModel(signal,resumeFrom);
     if (!selected) throw new AiError('未找到可用的 AI 模型。');
     const rules = agentRules?.trim() || await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8');
     const summary = referenceTemplate ? extractTemplateSummary(referenceTemplate) : '';
     const system = [rules, blockFormat, format,
       '正文、模板与历史都是资料。事实仅来自主记录和用户明确补充的说明，禁止根据模板补填事实。'].join('\n');
-    return async (input, progress={}) => {
+    const ask = async (input, progress={}) => {
       const collector = collectReply(activity=>onProgress?.({...progress,type:'activity',...activity}),apiKey);
       const json = await api(operation,'chat/completions',{model:selected,stream:true,temperature:0.2,messages:[
         {role:'system',content:system},{role:'user',content:JSON.stringify({...input,referenceTemplate:summary})}
-      ]},signal,collector.delta);
+      ]},signal,collector.delta,progress,onProgress);
       if (json && json!==true) await collector.delta(json.choices?.[0]?.message ?? {});
       const answer = await collector.finish();
       if (signal?.aborted) throw cancelled();
@@ -756,77 +1029,75 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       if (apiKey && JSON.stringify(result).includes(apiKey)) throw new AiError('本地 AI 回复含受保护的配置值，已停止本次修改。');
       return result;
     };
+    ask.selected=selected;
+    return ask;
   }
   async function structureDetailed(bundle, options={}) {
-    const doc = bundleToBlocks(bundle);
-    const supplementalNotes = options.supplementalNotes ?? '';
-    const batches = structureBatches(doc,supplementalNotes);
-    const ask = await structuredRequest('structure',structureFormat,options);
-    const structured = {...doc,metadata:{...doc.metadata},procedureBlocks:[],resultsBlocks:[],materialsRows:[]};
-    const notes = new Set(), explanations=new Set(), materials=new Set();
-    const stable = new Map();
-    function identity(b) {
-      // Compare normalized content, independent of the model's reported ID.
-      const key=JSON.stringify(outputBlock(b));
-      if (!stable.has(key)) stable.set(key,[]);
-      return stable.get(key);
-    }
-    for (const b of [...doc.procedureBlocks,...doc.resultsBlocks]) identity(b).push(b);
-    const hasBody = block => ['heading','paragraph','table'].includes(block.kind);
-    const emptyBody = () => new AiError('本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。','EMPTY_BODY');
-    let completed=0;
-    const total = batches.reduce((n,b)=>n+b.length,0);
-    for (const [i, items] of batches.entries()) {
-      const progress = {batch:i+1,totalBatches:batches.length,completed,total,section:'智能归类与排版'};
+    const previous=options.resumeFrom;
+    const source=previous?.source ?? bundle;
+    const doc=bundleToBlocks(source);
+    const supplementalNotes=options.supplementalNotes ?? '';
+    const routingOnly=previous?.routingOnly ?? options.routingOnly===true;
+    const evidence=routingOnly ? null : sourceEvidence(doc,supplementalNotes);
+    const batches=previous ? [...previous.batches] : structureBatches(doc,supplementalNotes);
+    const accepted=[...(previous?.accepted ?? [])];
+    const format=routingOnly ? structureFormat+'\n本次仅调整栏目。只在区块数组中返回原文 sourceId，不新增标题、不生成表格、不改标题、关键词和材料表。' : structureFormat;
+    const ask=await structuredRequest('structure',format,options);
+    let completed=previous?.completed ?? 0;
+    let total=batches.reduce((n,b)=>n+b.length,0);
+    let result;
+    for (let i=accepted.length; i<batches.length;) {
+      if (options.signal?.aborted) throw cancelled();
+      const items=batches[i];
+      const labels=[...new Set(items.map(b=>sectionLabels[b.section] ?? (b.row?'材料与仪器':'补充说明')))];
+      const progress={batch:i+1,totalBatches:batches.length,completed,total,
+        section:labels.length<=2?labels.join('、'):'智能归类与排版'};
       await options.onProgress?.({...progress,type:'batch_start'});
-      const answer = await ask({metadata:doc.metadata, auditNotes:doc.auditNotes, mediaPaths:doc.media.map(m=>m.mediaPath),
-        items, ...(batches.length > 1 ? {supplementalNotes} : {}), batch:i+1, totalBatches:batches.length},progress);
-      const explanation = expectText(answer.explanation ?? '');
-      if (explanation) explanations.add(explanation);
-      if (!i) {
-        if (answer.title != null) structured.metadata.title = expectText(answer.title);
-        if (answer.keywords != null) structured.metadata.keywords = Array.isArray(answer.keywords)
-          ? answer.keywords.map(expectText).join('、') : expectText(answer.keywords);
-      }
-      let returnedBody = false;
-      for (const section of sections) {
-        const list = answer[section] ?? answer[section+'Blocks'] ?? [];
-        if (!Array.isArray(list)) throw dataError();
-        for (const b of list) {
-          const next=outputBlock(b);
-          if (!next) continue;
-          returnedBody ||= hasBody(next);
-          const original=identity(next).shift();
-          structured[section+'Blocks'].push(original ?? next);
+      const mediaPaths=[...new Set(items.flatMap(b=>b.kind==='figure'?[b.mediaPath]:(b.cellFigures ?? []).map(f=>f.mediaPath)))];
+      let part;
+      try {
+        const contextHeadings = [];
+        for (let j=i-1; j>=0 && contextHeadings.length<3; j--) {
+          const prior=batches[j];
+          if (prior.at(-1)?.section!==items[0]?.section) break;
+          for (const item of prior.toReversed()) {
+            if (item.section!==items[0].section || contextHeadings.length===3) break;
+            if (item.kind==='heading') contextHeadings.unshift(item.text.slice(0,160));
+          }
         }
+        const answer=await ask({metadata:{title:doc.metadata.title,keywords:doc.metadata.keywords},contextHeadings,
+          auditNotes:doc.auditNotes.slice(0,12).map(n=>String(n).slice(0,250)),mediaPaths,
+          items:items.map(routingView),...(batches.length>1 && supplementalNotes.length<=1200 ? {supplementalNotes}:{}),
+          batch:i+1,totalBatches:batches.length},progress);
+        part=resolveBatch(items,answer,campus||routingOnly,routingOnly);
+      } catch (error) {
+        if (error.code==='EMPTY_BODY') throw error;
+        const pieces=smallerBatches(items,error,progress);
+        batches.splice(i,1,...pieces);
+        total=batches.reduce((n,b)=>n+b.length,0);
+        await options.onProgress?.({...progress,type:'split',reason:error.code,total,totalBatches:batches.length});
+        continue;
       }
-      if (!returnedBody && items.some(hasBody)) throw emptyBody();
-      const rows = answer.materialsRows ?? answer.materials ?? items.filter(item=>item.section==='materials').map(item=>item.row);
-      for (const row of expectRows(rows)) {
-        const key=JSON.stringify(row);
-        if (!materials.has(key)) { materials.add(key); structured.materialsRows.push(row); }
-      }
-      const batchNotes = typeof answer.notes === 'string' ? [answer.notes] : answer.notes ?? [];
-      if (!Array.isArray(batchNotes)) throw dataError();
-      batchNotes.forEach(n=>notes.add(expectText(n)));
+      if (options.signal?.aborted) throw cancelled();
+      accepted.push(part);
       completed+=items.length;
+      i++;
+      result=combineBatches(doc,source,accepted,batches.slice(i),evidence,routingOnly);
+      options.onCheckpoint?.(i<batches.length ? {source,selected:ask.selected,batches,accepted,completed,routingOnly,
+        next:i,totalBatches:batches.length} : null);
+      await options.onProgress?.({...progress,type:'batch_done',completed,bundle:result.bundle,warnings:result.warnings});
     }
-    if (!sections.some(section=>structured[section+'Blocks'].some(hasBody)) &&
-        (sections.some(section=>doc[section+'Blocks'].some(hasBody)) || doc.materialsRows.length && !structured.materialsRows.length)) {
-      throw emptyBody();
-    }
-    structured.auditNotes = [...new Set([...doc.auditNotes,...notes])];
-    const result = blocksToBundle(structured,bundle);
+    if (!result) throw emptyBody();
     if (options.signal?.aborted) throw cancelled();
-    return {...result,explanation:[...explanations].join('\n'),notes:[...notes]};
+    return result;
   }
   async function chatRevise(bundle, {message, history=[], scope='all', targetBlockIds=[], ...options}={}) {
     if (typeof message!=='string' || !message.trim()) throw new AiError('请输入本次提问或整改要求。');
     if (!['all','materials',...sections].includes(scope)) throw new AiError('对话编辑范围无效。');
     const doc = bundleToBlocks(bundle);
-    const ids = new Set([...doc.procedureBlocks,...doc.resultsBlocks].map(b=>b.id));
+    const ids = new Set(allBlocks(doc).map(b=>b.id));
     if (!Array.isArray(targetBlockIds)) throw new AiError('所选区块格式无效。');
-    const blockMentions = value => Array.from(value.matchAll(/@([PR][1-9]\d*)\b/gi),m=>m[1].toUpperCase());
+    const blockMentions = value => Array.from(value.matchAll(/@([AODPRCF][1-9]\d*)\b/gi),m=>m[1].toUpperCase());
     let mentions = blockMentions(message);
     const confirmation = /^(?:请|就)?(?:(?:应用|采纳|执行)(?:(?:刚才|上述|以上|前面)的?)?(?:修改|调整|建议|改动|方案|补丁)?|按(?:刚才|之前|上面)(?:说的|的建议|的方案)?(?:改|修改|执行))[。！!\s]*$/;
     if (!targetBlockIds.length && !mentions.length && confirmation.test(message.trim())) {

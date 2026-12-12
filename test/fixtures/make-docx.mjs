@@ -75,6 +75,19 @@ export function colloquialDocx() {
     p('结果：测得折痕间距为 8 mm。'),picture('rBody'),p('记录操作日志。')]);
 }
 
+export function paperBridgeDocx() {
+  return packBody([
+    p('摘要','Heading1'),p('虚构纸桥练习。'),
+    p('一、实验目的','Heading1'),p('比较两种纸桥。'),
+    p('Experimental Design','Heading1'),p('分为平铺组和拱形组。'),
+    table([['分组','预期'],['甲','平铺'],['乙','拱形']]),picture('rBody'),
+    p('实验步骤','Heading1'),p('逐个放上纸片。'),
+    p('Results & Discussion','Heading1'),p('观察到桥面下弯。'),
+    p('结论','Heading1'),p('本次拱形组承重较高。'),
+    p('References','Heading1'),p('虚构纸桥练习册。'),
+  ]);
+}
+
 export function mixedMetadataDocx() {
   const ledger = table([['Title','Keywords'],['Fictional paper folds','paper'],['Mark','Observation'],
     ['Paper strip','37 mm fold'],['Researcher','Paper operator']]);

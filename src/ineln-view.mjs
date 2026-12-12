@@ -1,4 +1,5 @@
 import { decodeTempData } from './ineln-protocol.mjs';
+import { isEditorType } from './record-sections.mjs';
 
 const voidTags = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '));
 const impliedEnds = {
@@ -293,7 +294,7 @@ function readModule(line) {
     htmlElements(th,node => node.tag === 'input' && /^field(?:\[\])?$/i.test(node.attrs.name || '')).map(controlValue));
   return {
     relayId:relay?.attrs['data-id'] || /^modul_line_(\d+)$/.exec(line.attrs.id || '')?.[1] || '',
-    dataType, componentId:componentId || (/^define(?:_data)?$/.test(dataType) ? '13' : ''), componentType,
+    dataType, componentId:componentId || line.attrs.component_id || (/^define(?:_data)?$/.test(dataType) ? '13' : ''), componentType,
     name:controlValue(title) || (defTitle ? htmlText(defTitle).trim() : ''), editorHtml:editor ? getInnerHtml(editor) : '',
     defineHeaders, defineRows:defineRows(nodes), uploadedFiles:nodes.filter(node => hasClass(node,'file_up_box')).map(readUpload),
   };
@@ -361,11 +362,11 @@ function htmlView(data, defaultCompanyId) {
     tabName:textValue(data.tabName), base_data, modules:lines.map(readModule) };
 }
 
-const moduleTypes = ['define_data','editor_data','upload_file_data'];
+const moduleTypes = ['define_data','editor_data','upload_file_data','abstract_data','operation_data','discuss_data','lite_data'];
 export function moduleTypeFromComponentId(id) {
   switch (id) {
     case 13: case '13': return 'define_data';
-    case 2: case '2': case 3: case '3': return 'editor_data';
+    case 2: case '2': case 3: case '3': case 11: case '11': case 12: case '12': return 'editor_data';
     case 7: case '7': return 'upload_file_data';
     default: return undefined;
   }
@@ -396,8 +397,8 @@ function wireModules(collection) {
         dataType:textValue(dataType), componentId:textValue(info.component_id ?? record.componentId ?? record.component_id ?? (dataType === 'define_data' ? '13' : '')),
         componentType:textValue(info.component_type ?? record.componentType ?? record.component_type),
         name:textValue(info.name ?? record.name ?? record.module_name ?? record.title ?? content.name ?? content.title),
-        editorHtml:textValue(record.editorHtml ?? content.html ?? (dataType === 'editor_data' && typeof data === 'string' ? data : '')),
-        ...(dataType === 'editor_data' ? { links:structuredClone(record.links ?? content.links ?? []) } : {}),
+        editorHtml:textValue(record.editorHtml ?? content.html ?? (isEditorType(dataType) && typeof data === 'string' ? data : '')),
+        ...(isEditorType(dataType) ? { links:structuredClone(record.links ?? content.links ?? []) } : {}),
         defineHeaders:structuredClone(defineHeaders), defineRows:structuredClone(defineRows),
         uploadedFiles:files.map(file => ({ fileId:textValue(file.fileId ?? file.file_id ?? file.id),
           fileName:textValue(file.fileName ?? file.file_name ?? file.name) })),

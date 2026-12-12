@@ -6,6 +6,7 @@ const messages = Object.freeze({
   'gui.stream_error':'整理流异常中断。', 'gui.stream_cancel':'整理已取消。',
   'ai.start':'AI 操作已开始。', 'ai.done':'AI 操作已完成。', 'ai.failed':'AI 操作失败。',
   'ai.http':'AI 请求已返回响应。', 'ai.retry':'已重新发起 AI 整理。',
+  'ai.inference_error':'AI 服务在响应中报告错误。',
   'ai.fallback':'AI 校验已保留原稿。', 'ai.cancelled':'AI 操作已取消。', 'ai.validation':'AI 返回内容需要核对。',
   'auth.start':'开始验证登录。', 'auth.preflight':'已检查登录预检响应。', 'auth.login':'已检查账号验证响应。',
   'auth.sso':'已检查单点登录响应。', 'auth.check':'已检查会话有效性。', 'auth.mfa':'需要邮箱二次验证。',
@@ -14,6 +15,7 @@ const messages = Object.freeze({
   'eln.request':'已发起鹰谷请求。', 'eln.response':'已收到鹰谷响应。', 'eln.failed':'鹰谷请求失败。',
   'eln.renew':'正在重新验证鹰谷会话。', 'eln.reconcile':'已核对重连后的草稿。',
   'publish.start':'开始写入草稿。', 'publish.done':'草稿发布流程完成。', 'publish.failed':'草稿发布流程失败。',
+  'preview.start':'开始只读核对草稿。', 'preview.done':'已核对草稿，未写入。', 'preview.failed':'只读核对未通过。',
   'publish.skipped':'已跳过同名附件。', 'publish.receipt':'已检查保存回执。', 'publish.readback':'已回读目标草稿。',
   'publish.retry':'正在重新读取草稿。', 'attachment.upload':'上传草稿附件。',
   'runtime.event':'运行事件。',
@@ -24,7 +26,7 @@ const levels = new Set(['info','warn','error']);
 const routes = new Set([
   ...('workbench logs import import-text template template/clear attachment attachment/remove agent-rules ai-allowlist ' +
       'credentials/status credentials/save credentials/clear models organize organize-stream organize/cancel ' +
-      'ai/chat-stream publish blocks/move bundle/undo auth/test mfa mfa/resend').split(' ').map(s => '/api/'+s),
+      'ai/chat-stream publish preview-target blocks/move blocks/edit bundle/undo auth/test mfa mfa/resend').split(' ').map(s => '/api/'+s),
   ...('unknown site/is-login experiment/view-exp experiment/reload-module experiment/add-module ' +
       'experiment/save-module experiment/save-experiment upload/ue-editor-img-upload upload/upload-file ' +
       'selection/get-book-list-template experiment/get-exp-id-by-exp-num experiment/get-exp-id-by-page ' +
@@ -32,6 +34,9 @@ const routes = new Set([
 ]);
 const extensions = new Set('other .docx .doc .pdf .txt .md .png .jpg .jpeg .gif .bmp .tif .tiff .webp .svg .csv .tsv .xlsx .xls .pptx .zip .json'.split(' '));
 const operations = new Set(['models','polish','structure','chat']);
+const aiReasons = new Set(['QUOTA','RATE_LIMIT','CONTEXT_LIMIT','TEMPERATURE','STREAM','FILTERED','BAD_REQUEST',
+  'OUTPUT_LIMIT','AUTH','INVALID_MODEL','UPSTREAM','INCOMPLETE_STREAM','NETWORK','TIMEOUT','INFERENCE',
+  'INVALID_STRUCTURE','EMPTY_BODY','AI_ERROR']);
 export const logResponseFields = Object.freeze('status code success ok error state result message msg data exp_id experiment_id expId exp_version'.split(' '));
 const publicResponseKeys = new Set(logResponseFields);
 const businessCodes = new Set([-1,0,1,200,302,400,401,403,404,409,422,500,503]);
@@ -45,7 +50,7 @@ const metrics = new Set(('durationMs bytes count total batch keptCount appliedCo
   'warningCount revision').split(' '));
 const flags = new Set(['ok','verified','receiptRecovered','receiptConfirmed','hiddenControlsMatch']);
 const groups = new Set(['summary','metrics','details','counts']);
-const metaKeys = [...metrics, ...flags, ...groups, 'extension','operation','route','status','httpStatus','responseKeys','businessCode'];
+const metaKeys = [...metrics, ...flags, ...groups, 'extension','operation','reason','route','status','httpStatus','responseKeys','businessCode'];
 
 // Iterate trusted keys, never caller-controlled key names. In particular, a
 // response may use an upload hash, sample name or account as its property name.
@@ -67,6 +72,7 @@ function cleanMeta(input, protect, depth = 0) {
       safe = logBusinessCode(value);
     } else if (key === 'route') safe = logRoute(value);
     else if (key === 'operation') safe = operations.has(value) ? value : undefined;
+    else if (key === 'reason') safe = aiReasons.has(value) ? value : undefined;
     else if (key === 'extension') safe = logExtension(value);
     else if (key === 'responseKeys' && Array.isArray(value)) {
       // Export a subset in fixed order, with each name at most once.
@@ -91,7 +97,7 @@ export function emitLog(onLog, level, event, meta) {
   } catch { /* The application does not depend on a diagnostic consumer. */ }
 }
 
-export function createRuntimeLogger({maxEntries = 2000, appVersion = '1.0.2', nodeVersion = process.version,
+export function createRuntimeLogger({maxEntries = 2000, appVersion = '1.1.0', nodeVersion = process.version,
   platform = process.platform, extraSensitiveValues = []} = {}) {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 0 || maxEntries > 0xffffffff) throw new RangeError('日志容量必须是非负整数。');
   const secrets = new Set();

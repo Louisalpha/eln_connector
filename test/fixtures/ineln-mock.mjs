@@ -72,7 +72,7 @@ function moduleMarkup(component, state) {
   }
   return '<div class="modul_line" id="modul_line_' + relay + '"><section modul_part data-type="' + type + '">'
     + '<input class="modul_part_id" data-id="' + relay + '" value="' + componentValue
-    + '" component_type="' + (id === 13 ? '2' : '') + '">'
+    + '" component_type="' + (component.componentType ?? (id === 13 ? '2' : '')) + '">'
     + '<input class="title_input" value="' + escape(title) + '">' + inner + '</section></div>';
 }
 
@@ -142,6 +142,12 @@ export function makeMock({
           contentHtml: recordControls(state.draft) + state.modules.map(mod => moduleMarkup(mod, state)).join('\n'),
         } });
       case 'experiment/add-module': {
+        const id=Number(form.get('componentId'));
+        if (id===11 || id===12) {
+          const type=id===11?'lite_data':'abstract_data';
+          state.modules.push({id,type,title:form.get('name'),relay:1200+state.modules.length});
+          return Response.json({status:1});
+        }
         const mod = components.find(entry => entry.id === Number(form.get('componentId')));
         if (!mod || state.modules.some(entry => entry.id === mod.id)) return Response.json({ status: 0 });
         state.modules.push({ ...mod, title: form.get('name') });
@@ -175,6 +181,10 @@ export function makeMock({
       }
       case 'experiment/save-experiment':
         state.draft = JSON.parse(gunzipSync(Buffer.from(form.get('tempData'), 'base64')).toString('utf8'));
+        if (state.modules.some(m=>m.id===11 || m.id===12)) {
+          const order = new Map(state.draft.module_data.map(m=>[m.info.exp_module_relay_id,m.info.class]));
+          state.modules.sort((a,b)=>order.get(a.relay)-order.get(b.relay));
+        }
         return Response.json({ status: 1, data: {
           exp_id: expId, exp_version: 5, relay_ids: state.modules.map(mod => mod.relay),
         } });

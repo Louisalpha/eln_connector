@@ -16,7 +16,8 @@ const metadataLabels = {
 };
 const resultHeading = /^(?:(?:experimental?|purification|experimental purification)\s+)?results?(?:\s*(?:and|&|\/|与)\s*(?:discussion|analysis|observations?))?$|^(?:实验|纯化)?结果(?:分析|与讨论|与分析)?$/i;
 const materialHeading = /^(?:(?:experimental?\s+)?(?:materials?|reagents?|instruments?|equipment|consumables?|chromatography columns?)(?:(?:\s*(?:and|&|\/|,)\s*)(?:materials?|reagents?|instruments?|equipment|consumables?))*)$|^(?:实验)?(?:材料|试剂|仪器|耗材|层析柱)(?:[、与和及\/](?:材料|试剂|仪器|耗材|设备))*$/i;
-const procedureHeading = /^(?:experimental?\s+)?(?:procedures?|methods?|protocols?|design|workflow|purpose|schedule|buffer preparation)$|^(?:实验)?(?:步骤|方法|流程|目的|日程|设计|缓冲液配制)$/i;
+import { bySection, lineRole, renderSections, sectionHeading, sectionSpecs } from './record-sections.mjs';
+const procedureHeading = /^(?:experimental?\s+)?(?:procedures?|methods?|protocols?|workflow|schedule|buffer preparation)$|^(?:实验)?(?:步骤|方法|流程|日程|缓冲液配制)$/i;
 const technique = /chromatograph|affinity|size.exclusion|gel filtration|ion.exchange|SDS[ -]?PAGE|\b(?:IMAC|IEX|SEC|HIC|FPLC|PAGE)\b|层析|凝胶过滤|电泳|亲和纯化|分子筛/i;
 // Share the same product grammar between prose extraction and whole-line headings.
 const mark = String.raw`(?:\s*(?:TM|™|®))?`;
@@ -294,8 +295,9 @@ function createRecord(buffer, fileName) {
     const layout = recipeLayout(block.rows);
     if (layout) recipes.set(block, layout);
   }
-  const procedure = [];
-  const results = [];
+  const output = bySection(()=>[]);
+  const {procedure,results} = output;
+  const bucket = role => output[role] ?? procedure;
   const stages = [];
   const observations = new Map();
   const hasResults = blocks.some(block => block.kind === 'p' && resultHeading.test(headingLabel(block.text)));
@@ -365,11 +367,13 @@ function createRecord(buffer, fileName) {
         if (row.length === 2) inspect(row.join(': '));
         for (const cell of row) inspect(cell);
       }
-      (area === 'results' ? results : procedure).push(block);
+      bucket(area).push(block);
       continue;
     }
     const text = block.text;
     const heading = headingLabel(text);
+    const label = sectionHeading(text);
+    const directRole = lineRole(text);
     const isResults = resultHeading.test(heading);
     const isMaterials = materialHeading.test(heading);
     const isProcedure = procedureHeading.test(heading);
@@ -389,7 +393,9 @@ function createRecord(buffer, fileName) {
     const phaseTitle = modelHeading || likelyHeading && (block.level || numbered || !column) && (numbered || technique.test(text)) &&
       (block.level > 0 || numbered || (text.length < 90 && !/[.。:：]/.test(text) && !/\b(?:used|was|were|using|collect|loaded)\b/i.test(text))) &&
       !/^\S[^:：]{0,28}[:：]/.test(text.replace(stagePrefix, ''));
-    if (isResults) {
+    if (label && !label.inline) {
+      area = label.role; stage = null; phaseKey = '';
+    } else if (isResults) {
       area = 'results'; stage = null; phaseKey = '';
     } else if (isMaterials) {
       area = 'materials'; stage = null; phaseKey = '';
@@ -398,7 +404,7 @@ function createRecord(buffer, fileName) {
         area = 'procedure'; stage = null; phaseKey = '';
       }
     }
-    if (phaseTitle && !isResults && !isProcedure && !isMaterials) {
+    if (phaseTitle && !directRole && !isResults && !isProcedure && !isMaterials && ['procedure','results','materials'].includes(area)) {
       const number = /^(?:(?:step|phase|stage)\s*)?(\d+)(?=\s*[.:、)–—-]|\s|$)/i.exec(text)?.[1];
       const matchedTechnique = text.match(technique)?.[0]?.toLowerCase();
       const identifiable = modelHeading || matchedTechnique || /^(?:step|stage|phase)/i.test(text) && block.level;
@@ -418,13 +424,17 @@ function createRecord(buffer, fileName) {
       else if (number || matchedTechnique) phaseKey = number ? 'Step ' + number : heading.toLowerCase();
     }
     const list = /^(?:materials?|reagents?|instruments?|equipment|材料|试剂|仪器)\s*[:：]\s*(.+)$/i.exec(text);
-    if (area === 'materials' && !recipeCaption && !isMaterials && !block.level && text && !list && !products.length) {
+    if (area === 'materials' && !directRole && !recipeCaption && !isMaterials && !block.level && text && !list && !products.length) {
       const value = text.replace(/^[•·▪]\s*/, '');
       if (!/^(?:column|层析柱)\s*[:：]/i.test(value)) addMaterial([value,'','','','','']);
     }
     if (list) for (const name of list[1].split(/[;；、]/)) addMaterial([name.trim(),'','','','','']);
     inspect(text, products);
-    (area === 'results' ? results : procedure).push(block);
+    // In an unheaded narrative, keep the observation and its following image
+    // together for the existing post-pass below.
+    const deferObservation = !hasResults && !stages.length && area==='procedure' &&
+      label?.inline && directRole==='results' && /^(?:实验)?结果(?:与讨论|分析)?[:：]/.test(text);
+    bucket(deferObservation ? area : directRole || area).push(block);
   }
   for (const [key, reagent] of recipeReagents) {
     if (!materialsByName.has(key)) addMaterial([reagent.name,'',[...reagent.stocks].join(' / '),'','','']);
@@ -447,7 +457,7 @@ function createRecord(buffer, fileName) {
       audit.add('已按关键词将疑似实验结果归入结果区，请核对');
     }
   }
-  return { metadata, materialsRows, media, byId, audit, procedure, results, stages };
+  return { metadata, materialsRows, media, byId, audit, ...output, stages };
 }
 
 function tableHtml(columns, rows, audit) {
@@ -511,8 +521,8 @@ function renderRecord(record, imageUrlMap, offlineFiles = false) {
     }
     return '<p style="' + paragraphStyle + '">' + content + '</p>';
   }
-  const procedureHtml = record.procedure.map(blockHtml).join('\n');
-  let resultsHtml = record.results.map(blockHtml).join('\n');
+  const html = renderSections(record,blockHtml);
+  let {resultsHtml} = html;
   if (stages.length > 1) {
     const rows = stages.map(({number,heading,columns,notes}) => [number,heading,[...columns].join('\n'),[...notes].join('\n')]);
     resultsHtml += '\n<h3>' + fontSpan('Purification Step Overview') + '</h3>\n' + tableHtml(summaryHeaders,rows,audit);
@@ -521,7 +531,7 @@ function renderRecord(record, imageUrlMap, offlineFiles = false) {
   resultsHtml += '\n<h3>' + fontSpan('Record Cross-Check Notes') + '</h3>\n' + (auditNotes.length
     ? '<ul>' + auditNotes.map(note => '<li>' + fontSpan(esc(note)) + '</li>').join('') + '</ul>'
     : '<p>' + fontSpan('未检测到需自动提示的项目。') + '</p>');
-  return { metadata, materialsRows, procedureHtml, resultsHtml, media, auditNotes };
+  return { metadata, materialsRows, ...html, resultsHtml, media, auditNotes };
 }
 
 export function compileDocxBuffer(buffer, { fileName = 'record.docx', imageUrlMap = {}, localMediaReferences = false } = {}) {
@@ -536,7 +546,11 @@ function preview(bundle) {
     '<title>' + esc(metadata.title) + '</title></head><body style="font-family: Times New Roman, SimSun, serif;">' +
     '<h1>' + fontSpan(esc(metadata.title)) + '</h1><dl>' + values.map(([key,value]) => '<dt>' + key + '</dt><dd>' + fontSpan(esc(value)) + '</dd>').join('') +
     '</dl><h2>Materials</h2>' + tableHtml(materialHeaders,materialsRows,new Set()) +
-    '<h2>Procedure</h2>' + procedureHtml + '<h2>Results</h2>' + resultsHtml + '</body></html>\n';
+    sectionSpecs.map(({role,name,required})=>{
+      const html = bundle[role+'Html'];
+      const label = role==='procedure'?'Procedure':role==='results'?'Results':name;
+      return required || html ? '<h2>'+esc(label)+'</h2>'+(html??'') : '';
+    }).join('') + '</body></html>\n';
 }
 
 async function checkOutput(target, directory) {

@@ -15,7 +15,7 @@ export { createZipBuffer, inspectZipBuffer };
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 const launcherName = '鹰谷实验记录助手.exe';
 const manifest = new Set([...PORTABLE_SOURCES, launcherName, '启动鹰谷实验记录助手.bat', 'runtime/node.exe']);
-const expectedCount = 24;
+const expectedCount = PORTABLE_SOURCES.length + 3;
 const expectedDirs = new Set([...manifest].map(name => path.posix.dirname(name)));
 const statIfPresent = filename => lstatSync(filename, {throwIfNoEntry:false});
 const sha256Of = buffer => createHash('sha256').update(buffer).digest('hex');

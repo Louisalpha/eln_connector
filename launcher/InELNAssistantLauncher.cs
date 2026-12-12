@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -78,9 +79,27 @@ internal static class InELNAssistantLauncher
         }
     }
 
-    [STAThread]
-    private static int Main()
+    // Check the real launcher, bundled runtime and UI without loading a browser
+    // profile, reading credentials, logging the URL or contacting a remote host.
+    private static bool CheckAsset(string url, string marker)
     {
+        HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+        request.Proxy = null;
+        request.AllowAutoRedirect = false;
+        request.Timeout = 5000;
+        request.ReadWriteTimeout = 5000;
+        request.KeepAlive = false;
+        using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+        using (StreamReader input = new StreamReader(response.GetResponseStream()))
+        {
+            return response.StatusCode == HttpStatusCode.OK && input.ReadToEnd().Contains(marker);
+        }
+    }
+
+    [STAThread]
+    private static int Main(string[] parameters)
+    {
+        bool selfTest = parameters.Length == 1 && parameters[0] == "--self-test";
         string root = AppDomain.CurrentDomain.BaseDirectory;
         Process node = null;
         string profile = null;
@@ -114,6 +133,13 @@ internal static class InELNAssistantLauncher
             }
             string url = ReadReady(line);
             readyReceived = true;
+            if (selfTest)
+            {
+                string site = new Uri(url).GetLeftPart(UriPartial.Authority);
+                return CheckAsset(url, "id=\"checkTarget\"") &&
+                    CheckAsset(site + "/app.js", "showTargetPreview") &&
+                    CheckAsset(site + "/style.css", ".record-preview") ? 0 : 2;
+            }
             string browser = FindBrowser();
             if (browser != null)
             {
@@ -134,6 +160,7 @@ internal static class InELNAssistantLauncher
         }
         catch (Exception)
         {
+            if (selfTest) return 1;
             MessageBox.Show("无法启动工作台。请解压完整便携包，并确认 runtime 下有 node.exe，当前目录可写。",
                 "鹰谷实验记录助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;

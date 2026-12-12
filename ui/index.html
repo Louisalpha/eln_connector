@@ -22,7 +22,7 @@
     <main>
       <p id="message" role="status" aria-live="polite"></p>
       <section id="step1">
-        <h1>导入实验记录</h1><p class="lede">选取实验文件或粘贴本次流水账，整理后在本机核对材料、步骤与结果。</p>
+        <h1>导入实验记录</h1><p class="lede">选取文件或粘贴流水账，核对实验目的、设计、材料、步骤与结果，再保存到鹰谷草稿。</p>
         <div class="card import">
           <label for="docx">本次实验文件</label><input id="docx" type="file" accept=".docx,.pdf,.txt,.md">
           <p>支持 Word、PDF、纯文本和 Markdown，单个文件最大 256 MB。</p>
@@ -38,10 +38,11 @@
           <p id="templateStatus" role="status"></p><button id="clearTemplate" hidden>移除参考模板</button>
         </div>
         <div class="card"><h2>整理方式</h2>
-          <label class="choice"><input type="radio" name="mode" value="structure" checked><span>本地 AI 智能归类与排版（推荐）<small>整理六列材料表，分开实验步骤与结果，按参考模板编排三线表</small></span></label>
+          <label class="choice"><input type="radio" name="mode" value="structure" checked><span>AI 智能归类与排版<small>按原文编号区分目的、设计、步骤、结果与结论，核对材料表和配图</small></span></label>
           <label class="choice"><input type="radio" name="mode" value="template"><span>模板 / 规则离线直传<small>保留原文，使用本机编译器生成预览</small></span></label>
-          <label class="choice"><input type="radio" name="mode" value="ai"><span>本地 AI 仅逐句润色<small>分批修订正文，保留原有章节、数字与表格</small></span></label>
+          <label class="choice"><input type="radio" name="mode" value="ai"><span>AI 仅逐句润色<small>分批修订正文，保留原有章节、数字与表格</small></span></label>
           <div id="aiOptions">
+            <label class="check" id="routingOnlyLabel"><input type="checkbox" id="routingOnly">只调整分栏，保留原文、标题、关键词和材料表</label>
             <label>API 地址<input id="aiBase" type="text" list="aiBaseList" placeholder="http://127.0.0.1:8000/v1 或 http://console.cfff.fudan.edu.cn/token/v1" autocomplete="off"></label>
             <datalist id="aiBaseList">
               <option value="http://127.0.0.1:8000/v1"></option>
@@ -51,6 +52,7 @@
             <label>API Key（选填）<input id="aiKey" type="password" autocomplete="off"></label>
             <div class="inline"><label>模型<input id="aiModel" type="text" list="modelList"><datalist id="modelList"></datalist></label><button id="models">读取模型</button></div>
           </div>
+          <p class="hint" id="serviceHint" role="status">选用校内或局域网地址时，整理文本会发送到所选服务。离线导入不调用模型。</p>
           <details id="allowlistPanel"><summary>允许的学校 / 机构 AI 地址白名单</summary>
             <p class="hint">除本机与局域网私网外，仅允许访问下方白名单中的接口地址（每行一条，支持 # 注释；未列入的公网 API 会被拦截）。勾选保存到本机后写入 用户配置目录下的 ai-allowlist.json，也可直接编辑该文件。</p>
             <label>白名单地址（每行一条）<textarea id="aiAllowlist" rows="4" disabled></textarea></label>
@@ -69,39 +71,57 @@
       </section>
       <section id="step2" hidden>
         <div class="section-head"><h1>预览与编辑</h1><button id="undo" disabled>撤销上一步修改</button></div>
-        <p class="lede">核对六列材料表及两区正文，可直接移动区块或让本地 AI 按要求修改。</p>
+        <p class="lede">点击栏目查看原文与图表。可按区块修改文字、调整顺序或更换所属栏目。</p>
         <section class="card" id="aiPanel" aria-labelledby="aiHeading" hidden>
-          <div class="section-head"><h2 id="aiHeading">本地 AI 整理进度</h2><span id="aiTime"></span></div>
+          <div class="section-head"><h2 id="aiHeading">AI 整理进度</h2><span id="aiTime"></span></div>
           <p id="aiProgressLabel"></p><progress id="aiProgress" max="1" value="0" aria-labelledby="aiProgressLabel"></progress>
           <p id="aiActivity" role="status"></p><p id="aiSnippet"></p>
-          <div class="actions left"><button id="stopAi" hidden>停止整理（保留当前已改内容）</button>
-            <button id="retryAi">重新执行 AI 整理</button></div>
+          <p id="resumeInfo" class="hint" role="status" hidden></p>
+          <div class="actions left"><button id="stopAi" hidden>停止整理（保留已完成批次）</button>
+            <button id="retryAi">重新执行 AI 整理</button>
+            <button id="restartAi" hidden>从当前稿重新整理</button></div>
           <details><summary>AI 逐句修改明细</summary><ol id="aiChanges"></ol></details>
         </section>
         <div class="card"><label>实验标题<input id="title"></label><label>关键词<input id="keywords"></label></div>
-        <div class="card"><div class="section-head"><h2>材料与仪器</h2><button id="addRow">添加一行</button></div>
+        <div class="section-map" role="navigation" aria-label="按栏目定位" id="sectionNavigation"></div>
+        <div class="preview-grid optional-grid">
+          <section class="card full" id="abstractCard" hidden><h2>摘要 <small lang="en">Abstract</small></h2><p id="abstractCount" class="block-count"></p>
+            <div id="abstractDocument" class="record-preview" role="region" aria-label="摘要预览" tabindex="0"></div></section>
+          <section class="card" id="purposeCard" hidden><h2>实验目的 <small lang="en">Purpose</small></h2><p id="purposeCount" class="block-count"></p>
+            <div id="purposeDocument" class="record-preview" role="region" aria-label="目的预览" tabindex="0"></div></section>
+          <section class="card" id="designCard" hidden><h2>实验设计 <small lang="en">Design</small></h2><p id="designCount" class="block-count"></p>
+            <div id="designDocument" class="record-preview" role="region" aria-label="设计预览" tabindex="0"></div></section>
+        </div>
+        <div class="card" id="materialsCard"><div class="section-head"><h2>材料与仪器</h2><button id="addRow">添加一行</button></div>
           <div class="scroll"><table class="grid"><thead><tr><th>名称</th><th>批号</th><th>规格</th><th>货号 / 型号</th><th>生产厂家</th><th>备注</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div>
         </div>
         <div class="preview-grid">
-          <section class="card"><h2>实验步骤 <small lang="en">Procedure</small></h2><p id="procedureCount" class="block-count"></p>
-            <iframe id="document" title="实验步骤预览" sandbox=""></iframe></section>
-          <section class="card"><h2>实验结果 <small lang="en">Results</small></h2><p id="resultsCount" class="block-count"></p>
-            <iframe id="resultsDocument" title="实验结果预览" sandbox=""></iframe></section>
+          <section class="card" id="procedureCard"><h2>实验步骤 <small lang="en">Procedure</small></h2><p id="procedureCount" class="block-count"></p>
+            <div id="document" class="record-preview" role="region" aria-label="实验步骤预览" tabindex="0"></div></section>
+          <section class="card" id="resultsCard"><h2>结果与讨论 <small lang="en">Results &amp; Discussion</small></h2><p id="resultsCount" class="block-count"></p>
+            <div id="resultsDocument" class="record-preview" role="region" aria-label="实验结果预览" tabindex="0"></div></section>
+        </div>
+        <div class="preview-grid optional-grid">
+          <section class="card" id="conclusionCard" hidden><h2>结论 <small lang="en">Conclusion</small></h2><p id="conclusionCount" class="block-count"></p>
+            <div id="conclusionDocument" class="record-preview" role="region" aria-label="结论预览" tabindex="0"></div></section>
+          <section class="card" id="referencesCard" hidden><h2>参考文献 <small lang="en">References</small></h2><p id="referencesCount" class="block-count"></p>
+            <div id="referencesDocument" class="record-preview" role="region" aria-label="文献预览" tabindex="0"></div></section>
         </div>
         <div class="card"><details id="audit"><summary>文档核对提示</summary><ul></ul></details>
-          <details><summary>段落块快速定位与一键移动</summary>
-            <label>查找区块<input id="findBlock" type="search" placeholder="区块编号或原文片段"></label>
+          <details id="blockTools" open><summary>区块定位与编辑</summary>
+            <div class="inline"><label>查找区块<input id="findBlock" type="search" placeholder="区块编号或原文片段"></label>
+            <label>筛选栏目<select id="sectionFilter"><option value="">所有栏目</option><option value="moved">只看跨栏移动的区块</option></select></label></div>
+            <p class="hint" id="movedCount"></p>
             <ul id="blockList"></ul></details></div>
         <section class="card" id="chatPanel" aria-labelledby="chatHeading">
-          <h2 id="chatHeading">与本地 AI 对话整改</h2>
+          <h2 id="chatHeading">与 AI 核对和修改</h2>
           <div id="conversation" role="log" aria-live="polite"></div>
           <label>修改范围<select id="chatScope">
-            <option value="all">全文上下文 + 局部补丁</option><option value="procedure">仅改步骤</option>
-            <option value="results">仅改结果</option><option value="materials">仅改材料</option>
+            <option value="all">全文（可跨栏移动）</option><option value="materials">仅改材料</option>
           </select></label>
-          <div class="actions left"><button type="button" id="askClassify">检查步骤与结果归类</button>
+          <div class="actions left"><button type="button" id="askClassify">检查各栏归类</button>
             <button type="button" id="askTable">将选段改为三线表</button></div>
-          <label>问题或修改要求<textarea id="chatInput" rows="3" placeholder="可用 @P1 或 @R2 引用上方区块"></textarea></label>
+          <label>问题或修改要求<textarea id="chatInput" rows="3" placeholder="例如：把 @P1 移到实验设计，保留原文"></textarea></label>
           <p id="chatStatus" role="status"></p>
           <div class="actions"><button id="stopChat" hidden>停止对话</button><button class="primary" id="sendChat">发送</button></div>
         </section>
@@ -125,14 +145,29 @@
         </div>
         <div class="card"><h2>目标实验页</h2><label>选择方式<select id="targetType">
           <option value="number">按页码定位</option><option value="draft">从我的草稿中选择</option><option value="new">在记录本中新建空白页</option>
-        </select></label><label id="numberLabel">实验页码<input id="expNum" placeholder="例如 N260769-002"></label>
+        </select></label><label id="numberLabel">实验页码<input id="expNum" placeholder="例如 DEMO0001-001"></label>
           <label id="targetLabel" hidden><span id="targetCaption"></span><select id="targetList"></select></label>
           <p class="hint" id="targetHint" hidden>首次点击后读取候选项，选定后再次点击上传。</p></div>
-        <div class="actions"><button data-go="2" disabled>返回预览</button><button class="primary" id="publish" disabled>立即登录并上传</button></div>
+        <div class="card"><h2>将写入的栏目</h2>
+          <p id="publishLayout" class="hint">请先导入记录。</p>
+          <label class="check"><input type="checkbox" id="compactSections">沿用旧模板，把新增正文合并到步骤和结果</label>
+          <label class="check"><input type="checkbox" id="reuseImages" checked>更新草稿时复用内容相同的已有图片</label>
+          <label class="check" id="keepMetadataLabel"><input type="checkbox" id="keepMetadata">保留目标页已有的标题和关键词</label>
+          <p class="hint" id="publishProgressNote" hidden>本次整理尚未全部完成，未整理的区块仍为原文。请先核对预览。</p>
+        </div>
+        <div class="actions"><button data-go="2" disabled>返回预览</button><button id="checkTarget">只读核对目标</button><button class="primary" id="publish" disabled>立即登录并上传</button></div>
+        <div class="card report" id="targetPreview" hidden tabindex="-1"><h2>预计变动 · 尚未写入</h2><dl></dl>
+          <p class="hint">核对的是当前草稿快照，保存前请留意其他人是否也在编辑。没有变化时可以直接返回。</p></div>
         <div class="card report" id="report" hidden tabindex="-1"><h2>草稿回读核验报告</h2><dl></dl></div>
       </section>
     </main>
   </div>
+  <dialog id="blockEditor"><form id="blockForm"><h2 id="blockTitle">编辑区块</h2>
+    <label>纯文本<textarea id="blockText" rows="9" maxlength="200000"></textarea></label>
+    <p class="hint">只更新所选区块的文字。表格和图片可在此修改标题或图注。</p>
+    <p role="status" id="blockError"></p>
+    <div class="actions"><button type="button" id="cancelBlock">取消</button><button class="primary">应用到预览</button></div>
+  </form></dialog>
   <dialog id="mfa"><form id="mfaForm"><h2>邮箱验证</h2><p id="mfaInfo"></p>
     <label>四位验证码<input id="code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required autocomplete="one-time-code"></label>
     <p id="mfaStatus" role="status"></p><div class="actions"><button type="button" id="resendMfa">重新发送验证码</button><button type="button" id="cancelMfa">取消</button><button class="primary">验证并继续</button></div>

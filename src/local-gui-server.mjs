@@ -12,6 +12,7 @@ import { once } from 'node:events';
 import { compileDocxBuffer } from './docx-record-compiler.mjs';
 import { compilePdfBuffer, compileTextBuffer } from './pdf-record-compiler.mjs';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
+import { allBlocks, sections, validBlockId } from './record-sections.mjs';
 import { createCredentialStore } from './credential-store.mjs';
 import { AiError, createLocalAiAssistant, DEFAULT_ALLOWED_AI_BASE_URLS, normalizeAllowedAiBaseUrls } from './local-ai-assistant.mjs';
 import { AuthError, createAuthSession } from './ineln-auth.mjs';
@@ -23,7 +24,7 @@ import { createRuntimeLogger, emitLog, logExtension, logRoute } from './runtime-
 const uiDir = fileURLToPath(new URL('../ui/', import.meta.url));
 const defaultRulesFile = new URL('../prompts/agent.md', import.meta.url);
 const assets = new Map([['/', ['index.html', 'text/html']], ['/app.js', ['app.js', 'text/javascript']], ['/style.css', ['style.css', 'text/css']]]);
-const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self'; frame-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self'; frame-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 const MiB = 1024 * 1024;
 class GuiError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -88,6 +89,9 @@ function publishFailure(error) {
     [/readback materials/i, '材料表回读不一致，请核对列标题和单元格。'],
     [/readback editor/i, '正文回读不一致，请核对步骤、结果、表格边线、字体、链接和图片。'],
     [/readback attachments/i, '附件回读不完整，请核对原附件和本次上传的文件。'],
+    [/Unrecognized table module/i, '目标页有参考文献表或自定义表格，不能当作材料表覆盖。请使用兼容模板或空白草稿。'],
+    [/Compact layout conflicts/i, '目标页已有扩展栏目。请取消“合并到步骤和结果”，以免留下重复内容。'],
+    [/Extra editor|Conflicting editor|Ambiguous target|Unrecognized module/i, '目标页有未识别、冲突或重复的栏目。已停止整页保存，请核对鹰谷中的栏目名称和类型。'],
     [/readback module|target modules|existing module|mount/i, '模块标识或顺序未通过核验，请在鹰谷查看实际草稿。'],
     [/partial|incomplete|changed|reconcil|unconfirmed|before retry/i, '保存状态不确定，请先核对鹰谷草稿，避免重复写入。'],
   ];
@@ -120,7 +124,7 @@ export async function startGuiServer({
 } = {}) {
   const secret = randomBytes(32).toString('hex');
   const expected = Buffer.from(secret);
-  const logger = createRuntimeLogger({appVersion:'1.0.2'});
+  const logger = createRuntimeLogger({appVersion:'1.1.0'});
   const hooks = {onLog:logger.onLog, rememberSecret:logger.rememberSecret};
   logger.rememberSecret(secret);
   store ??= createCredentialStore(hooks);
@@ -238,6 +242,7 @@ export async function startGuiServer({
     blocks ??= previewBlocks(current.bundle);
     return {current:true, name:current.name, revision:current.revision, sourceId:current.sourceId, logSummary,
       bundle:current.bundle, blocks, canUndo:current.undo.length > 0,
+      resume:current.checkpoint?.progress ?? null,
       history:current.history, template, attachments:[...attachments].map(([id, file]) => ({id,name:path.basename(file)}))};
   }
   function remember() {
@@ -249,6 +254,7 @@ export async function startGuiServer({
     if (revision !== undefined && revision !== current.revision) deny('预览内容已变更，请先核对最新预览后再操作。',409);
   }
   function setBundle(bundle) {
+    current.checkpoint = null;
     current.bundle = bundle;
     current.revision++;
   }
@@ -302,7 +308,7 @@ export async function startGuiServer({
       try { await discardStaged(file); }
       catch { /* A locked old staging folder will be retried when the session closes. */ }
     }
-    importLog(name,bytes,bundle,blocks.procedureBlocks.length + blocks.resultsBlocks.length);
+    importLog(name,bytes,bundle,allBlocks(blocks).length);
     return state(blocks);
   }
   async function importText(body) {
@@ -341,7 +347,7 @@ export async function startGuiServer({
       const bundle = compileRecord(await readFile(filename), name);
       if (kind === 'template') {
         const doc = bundleToBlocks(bundle);
-        const blocks = [...doc.procedureBlocks, ...doc.resultsBlocks];
+        const blocks = allBlocks(doc);
         const summary = extractTemplateSummary(bundle, name);
         template = {name, summary, headingCount:blocks.filter(b => b.kind === 'heading').length,
           tableCount:blocks.filter(b => b.kind === 'table').length};
@@ -383,6 +389,9 @@ export async function startGuiServer({
     checkRevision(body.revision);
     const bundle = editedBundle(body);
     const result = await publish({ ...shared, ...options, bundle, title: bundle.metadata.title, keywords: bundle.metadata.keywords,
+      compactSections:body.compactSections===true, reuseExistingImages:body.reuseExistingImages===true,
+      keepTargetMetadata:body.keepTargetMetadata===true && !options.createNewPage,
+      skipUnchanged:!options.createNewPage,
       attachDocx: body.attachDocx === true, originalDocxPath: current.filename,
       attachSource: body.attachSource === true, originalSourcePath: current.filename,
       allowDuplicateAttachmentNames: body.allowDuplicateAttachmentNames === true,
@@ -392,24 +401,57 @@ export async function startGuiServer({
       pending = {...job, challenge:result};
       return publicChallenge(result);
     }
+    if (options.previewOnly) {
+      if (result?.previewOnly!==true || result.saved!==false) deny('未能确认只读核对结果，请先查看目标草稿。',409);
+      testedConnection=shared;
+      if (body.target.type==='draft') selection={shared,type:'draft',ids:new Set([String(body.target.value)])};
+      return {previewOnly:true,revision:current.revision,report:result};
+    }
     if (!result?.verified) deny('发布未取得完整回读。请在鹰谷核对目标草稿和附件后再操作。', 409);
     if (bundle !== current.bundle) { remember(); setBundle(bundle); }
     testedConnection = shared;
-    return { published: true, revision:current.revision, report: result };
+    return { published: !result.unchanged, ...(result.unchanged ? {unchanged:true} : {}),
+      revision:current.revision, report: result };
   }
   function moveBlock(body) {
-    if (!['procedure','results'].includes(body.section) || !/^[PR][1-9]\d*$/.test(body.blockId)) deny('请选择有效的区块和目标章节。');
+    if (!sections.includes(body.section) || !validBlockId(body.blockId)) deny('请选择有效的区块和目标章节。');
     const doc = bundleToBlocks(current.bundle);
-    const from = [doc.procedureBlocks,doc.resultsBlocks].find(list => list.some(b => b.id === body.blockId));
+    const from = sections.map(s=>doc[s+'Blocks']).find(list => list.some(b => b.id === body.blockId));
     if (!from) deny('此区块已变更，请刷新后选择。',409);
-    applyForm(body.edits);
-    doc.metadata = current.bundle.metadata;
-    doc.materialsRows = current.bundle.materialsRows;
-    const to = body.section === 'results' ? doc.resultsBlocks : doc.procedureBlocks;
-    if (from === to) return state();
-    const [block] = from.splice(from.findIndex(b => b.id === body.blockId),1);
-    to.push(block);
-    const result = blocksToBundle(doc,current.bundle);
+    const to = doc[body.section+'Blocks'];
+    const index = from.findIndex(b=>b.id===body.blockId);
+    const block = from[index];
+    let count=1;
+    if (body.withChildren===true && block.kind==='heading') {
+      while (index+count<from.length) {
+        const next=from[index+count];
+        if (next.kind==='heading' && next.level<=block.level) break;
+        count++;
+      }
+    }
+    if (from === to && !body.direction) { applyForm(body.edits); return state(); }
+    if (body.direction!==undefined && (!['up','down'].includes(body.direction) || from!==to || count!==1)) deny('区块移动方向无效。');
+    const at=from!==to ? to.length : index+(body.direction==='up'?-1:1);
+    if (at<0 || from===to && at>=from.length) deny('区块已在栏目边界。');
+    to.splice(at,0,...from.splice(index,count));
+    return updateBlocks(doc,body.edits);
+  }
+  function editBlock(body) {
+    if (!validBlockId(body.blockId) || typeof body.text!=='string' || body.text.length>200000) deny('请选择区块并输入有效文字。');
+    const doc=bundleToBlocks(current.bundle);
+    const block=allBlocks(doc).find(b=>b.id===body.blockId);
+    if (!block) deny('此区块已变更，请刷新后选择。',409);
+    const field=['paragraph','heading'].includes(block.kind) ? 'text' : 'caption';
+    if (field==='text' && !body.text.trim()) deny('正文不能为空，请保留原文或重新编辑。');
+    if (block[field]===body.text) { applyForm(body.edits); return state(); }
+    block[field]=body.text;
+    return updateBlocks(doc,body.edits);
+  }
+  function updateBlocks(doc,input) {
+    const edited=editedBundle(input);
+    doc.metadata=edited.metadata;
+    doc.materialsRows=edited.materialsRows;
+    const result=blocksToBundle(doc,edited);
     remember();
     setBundle(result.bundle);
     return {...state(),warnings:result.warnings};
@@ -423,11 +465,24 @@ export async function startGuiServer({
     const message = typeof body.message === 'string' && body.message.trim();
     const scope = body.scope ?? 'all';
     const ids = body.targetBlockIds ?? [];
-    if (chat && (!message || !['all','procedure','results','materials'].includes(scope) ||
-        !Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[PR][1-9]\d*$/.test(id)))) deny('请核对对话内容、作用域与目标块编号。');
+    if (chat && (!message || !['all','materials',...sections].includes(scope) ||
+        !Array.isArray(ids) || !ids.every(validBlockId))) deny('请核对对话内容、作用域与目标块编号。');
     if (!chat && body.mode && !['structure','polish'].includes(body.mode)) deny('未知的整理模式。');
     const context = chat || structure ? {agentRules:(await rulesState()).rules,referenceTemplate:template?.summary ?? ''} : {};
+    const mode=structure?'structure':'polish';
+    const settings={mode,baseUrl:body.ai?.baseUrl?.trim(),model:body.ai?.model?.trim() ?? '',
+      routingOnly:structure && body.routingOnly===true,
+      supplementalNotes:structure?body.supplementalNotes ?? '':'',...context};
+    // Checkpoints never cross the local server boundary. They contain no
+    // access token, only the source, accepted batches and processing settings.
+    const prior=!chat && body.retry===true && body.restart!==true && current.checkpoint;
+    if (body.resume===true && !prior) deny('续接进度已失效，请核对当前预览再开始整理。',409);
+    if (prior && (prior.revision!==current.revision || !isDeepStrictEqual(settings,prior.settings) ||
+        editedBundle(body.edits)!==current.bundle || body.ai?.enabled===false)) {
+      deny('文稿、模型或整理设置已变化。请恢复原设置后续接，或选择从当前稿重新整理。',409);
+    }
     applyForm(body.edits);
+    if (!chat && !prior) current.checkpoint=null;
     selection = pending = null;
     aiController = controller;
     const completion = Promise.withResolvers();
@@ -445,7 +500,7 @@ export async function startGuiServer({
     res.once('close', disconnect);
     res.writeHead(200, {'Content-Type':'application/x-ndjson; charset=utf-8'});
     res.flushHeaders();
-    let recorded = false;
+    let recorded = prior?.recorded ?? false, checkpoint;
     function commit(bundle) {
       if (!bundle || isDeepStrictEqual(bundle,current.bundle)) return;
       if (!recorded) { remember(); recorded = true; }
@@ -453,22 +508,33 @@ export async function startGuiServer({
     }
     async function send(event) {
       if (res.destroyed || res.writableEnded || signal.aborted) return;
-      if (!chat && !structure && event.type === 'batch_done') {
+      if (!chat && event.type === 'batch_done') {
         commit(event.bundle);
-        event = {...event, revision:current.revision};
+        const progress = checkpoint ? {mode,completedBatches:checkpoint.next,totalBatches:checkpoint.totalBatches} : null;
+        current.checkpoint = checkpoint ? {settings,recorded,revision:current.revision,data:checkpoint,progress} : null;
+        event = {...event, revision:current.revision, resume:progress};
+        if (structure && event.bundle) event.blocks=previewBlocks(event.bundle);
+        if (event.bundle?.media?.length && event.bundle.media===current.bundle.media) {
+          // The browser already has these images. Do not stream the same bytes
+          // again for every accepted batch.
+          event.bundle={...event.bundle,media:undefined};
+          event.reuseMedia=true;
+        }
       }
       if (!res.write(JSON.stringify({...event,logSummary:logger.summary()}) + '\n')) await once(res, 'drain', {signal});
     }
     let terminal;
     try {
-      const options = {...context, signal, onProgress:send, retry:body.retry === true};
+      const options = {...context, signal, onProgress:send, retry:body.retry === true,
+        resumeFrom:prior?.data,onCheckpoint:value=>{checkpoint=value;}};
       let result;
       if (chat) result = await assistant.chatRevise(current.bundle, {...options,history:current.history,message,scope,targetBlockIds:ids});
-      else if (structure) result = await assistant.structureDetailed(current.bundle, {...options,supplementalNotes:body.supplementalNotes ?? ''});
+      else if (structure) result = await assistant.structureDetailed(current.bundle, {...options,routingOnly:settings.routingOnly,supplementalNotes:settings.supplementalNotes});
       else result = await assistant.organizeDetailed(current.bundle, options);
       if (signal.aborted) terminal = {type:'cancelled'};
       else {
         commit(result.bundle);
+        if (!chat) current.checkpoint=null;
         const {reply, explanation, notes, warnings, appliedCount, summary} = result;
         if (structure || chat) {
           const content = [reply || explanation, ...(notes || []), ...(warnings || [])].filter(Boolean).join('\n');
@@ -478,7 +544,8 @@ export async function startGuiServer({
       }
     } catch (error) {
       terminal = signal.aborted ? {type:'cancelled'} :
-        {type:'error', message:error instanceof AiError ? error.message :
+        {type:'error', message:error instanceof AiError ?
+          error.message + (current.checkpoint?' 已保留完成的批次，其余区块仍是原文。':'') :
           structure || chat ? '本地 AI 请求失败，已保留原稿。' : '本地 AI 整理失败，已保留完成的批次。'};
     } finally {
       aiController = null;
@@ -531,9 +598,10 @@ export async function startGuiServer({
     }
     if (route === '/api/models') return { models: await (await assistantFor(body.ai)).listModels() };
     if (!current && !['/api/auth/test','/api/mfa','/api/mfa/resend'].includes(route)) deny('请先导入实验记录。');
-    if (['/api/publish','/api/blocks/move','/api/bundle/undo','/api/organize-stream','/api/ai/chat-stream'].includes(route)) checkRevision(body.revision);
+    if (['/api/publish','/api/preview-target','/api/blocks/move','/api/blocks/edit','/api/bundle/undo','/api/organize-stream','/api/ai/chat-stream'].includes(route)) checkRevision(body.revision);
     if (route === '/api/organize-stream' || route === '/api/ai/chat-stream') return streamAi(body, res, route === '/api/ai/chat-stream');
     if (route === '/api/blocks/move') return moveBlock(body);
+    if (route === '/api/blocks/edit') return editBlock(body);
     if (route === '/api/bundle/undo') {
       applyForm(body.edits);
       const previous = current.undo.pop();
@@ -560,7 +628,9 @@ export async function startGuiServer({
       return finish(job);
     }
     const testConnection = route === '/api/auth/test';
-    if (!testConnection && route !== '/api/publish') deny('请求路径无效。', 404);
+    const preview = route === '/api/preview-target';
+    if (!testConnection && !preview && route !== '/api/publish') deny('请求路径无效。', 404);
+    if (preview && body.target?.type==='new') deny('只读核对仅适用于已经存在的草稿。');
     pending = null;
     if (body.cookieHeader != null && typeof body.cookieHeader !== 'string') deny('Cookie 格式无效。');
     const cookie = body.cookieHeader?.trim();
@@ -574,6 +644,7 @@ export async function startGuiServer({
       if (!Array.isArray(body.attachmentIds) || new Set(body.attachmentIds).size !== body.attachmentIds.length ||
           !body.attachmentIds.every(id => attachments.has(id))) deny('附件选择已失效。');
       options = targetOptions(body.target);
+      if (options && preview) options.previewOnly=true;
       if (options && body.target.type !== 'number') {
         if (prior?.type !== body.target.type || !prior.ids.has(String(body.target.value))) deny('请重新读取并选择目标。');
         return finish({ shared: prior.shared, body, options });
@@ -674,7 +745,9 @@ export async function startGuiServer({
       }
       finally { busy = false; }
     } catch (error) {
-      const fallback = route === '/api/publish' || route === '/api/mfa'
+      const fallback = route === '/api/preview-target' && !(error instanceof PublicationError)
+        ? '只读核对失败。请检查登录、实验页码和目标页是否可以编辑。'
+        : route === '/api/publish' || route === '/api/preview-target' || route === '/api/mfa'
         ? publishFailure(error)
         : route.startsWith('/api/credentials/') ? '无法访问当前用户的系统凭据。'
         : ['/api/models', '/api/organize'].includes(route) ? 'AI 请求失败，请检查允许的服务地址、API Key、模型设置和返回格式。' : '本机操作失败。';

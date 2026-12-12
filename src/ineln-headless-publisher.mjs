@@ -10,13 +10,16 @@ import { prepareAttachments, resolveExperiment, uploadAttachment } from './ineln
 import { checkDraftAcknowledgement, comparisonBase, comparisonEvidence, completeBaseControls, createInElnClient, decodeTempData, DraftSaveUnconfirmedError, hiddenControlsMatch, isObject, MAX_UPLOADED_IMAGE_URL_BYTES, parseExperimentViewResponse, preflightTempData, recordId, safeImageUrl } from './ineln-protocol.mjs';
 import { associationFields, extractReloadEditorHtml, htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
 import { emitLog } from './runtime-logger.mjs';
+import { bySection, compactBundle, isEditorType, optionalSections, sectionOfEditor, sections, sectionSpecs } from './record-sections.mjs';
 
+const materialTarget = {role:'materials', componentId:13, type:'define_data', name:'Materials & Instruments'};
 const targets = [
-  { role: 'materials', componentId: 13, type: 'define_data', name: 'Materials & Instruments' },
-  { role: 'procedure', componentId: 2, type: 'editor_data', name: 'Experimental Procedure' },
-  { role: 'results', componentId: 3, type: 'editor_data', name: 'Results & Discussion' },
+  ...sectionSpecs.flatMap(spec=>[...(spec.role==='procedure' ? [materialTarget] : []), {...spec,type:'editor_data'}]),
   { role: 'attachments', componentId: 7, type: 'upload_file_data', name: 'Upload File' },
 ];
+const editorRoles = roles => sections.filter(s=>roles.has(s));
+const mediaReferences = media => sections.flatMap(s=>media[s]);
+const hasContent = (bundle,role) => Boolean(bundle[role+'Html']?.trim());
 const headers = ['Name', 'Batch No.', 'Specifications', 'Item / model', 'Manufacturer.', 'Remarks'];
 
 // Only fixed, local diagnostics reach the CLI. Transport bodies, credentials and paths stay out.
@@ -42,7 +45,9 @@ async function loadBundle(options) {
     }
     if (!isObject(bundle) || !Array.isArray(bundle.materialsRows) || !Array.isArray(bundle.media) ||
         !bundle.materialsRows.every(row => Array.isArray(row) && row.length <= 6 && row.every(cell => typeof cell === 'string' || cell === null)) ||
-        typeof bundle.procedureHtml !== 'string' || typeof bundle.resultsHtml !== 'string') throw new Error();
+        typeof bundle.procedureHtml !== 'string' || typeof bundle.resultsHtml !== 'string' ||
+        optionalSections.some(s=>bundle[s+'Html']!==undefined && typeof bundle[s+'Html']!=='string')) throw new Error();
+    if (options.compactSections === true) bundle = compactBundle(bundle);
     return { bundle, directory: bundlePath ? path.dirname(bundlePath) : options.bundleDir && await realpath(options.bundleDir) };
   } catch {
     fail('Could not compile or read the local draft bundle.');
@@ -94,18 +99,17 @@ function prepareMedia(bundle, overrides) {
     }
   }
   const referenced = new Set();
-  const procedure = inspectImages(bundle.procedureHtml, manifest, inlineSources, referenced);
-  const results = inspectImages(bundle.resultsHtml, manifest, inlineSources, referenced);
+  const sectionsMedia = bySection(s=>inspectImages(bundle[s+'Html'] ?? '', manifest, inlineSources, referenced));
   if (manifest.size !== referenced.size) fail('The bundle contains media outside its editor content.');
   const urls = new Map();
   for (const key of manifest.keys()) {
     if (Object.hasOwn(overrides, key)) urls.set(key, safeImageUrl(overrides[key]));
   }
-  return { procedure, results, urls, manifest };
+  return { ...sectionsMedia, urls, manifest };
 }
 
 async function readPendingImages(media, directory) {
-  const pending = new Set([...media.procedure, ...media.results]
+  const pending = new Set(mediaReferences(media)
     .filter(image => image.local && image.reuseUrl === undefined && !media.urls.has(image.src))
     .map(image => image.src));
   const uploads = [];
@@ -133,9 +137,28 @@ async function readPendingImages(media, directory) {
 }
 
 async function reuseEditorImages(media, roles, uploads, client) {
+  if (client.matchEditorImage) {
+    const pending = new Set(uploads);
+    const seen = new Set();
+    for (const role of editorRoles(roles)) {
+      if (!pending.size) break;
+      const nodes = htmlElements(parseHtml(roles.get(role).editorHtml ?? ''), node=>node.tag==='img');
+      for (const {attrs} of nodes) {
+        if (!pending.size) break;
+        if (!attrs.src || Object.hasOwn(attrs,'srcset') || seen.has(attrs.src)) continue;
+        seen.add(attrs.src);
+        for (const match of await client.matchEditorImage(attrs.src,[...pending])) {
+          if (!pending.delete(match)) continue;
+          media.urls.set(match.key,attrs.src);
+        }
+      }
+    }
+    return [...pending];
+  }
+  // Compatibility for custom clients that only support pairwise checks.
   const byKey = new Map(uploads.map(upload => [upload.key, upload]));
   const checked = new Map();
-  for (const role of ['procedure', 'results']) {
+  for (const role of editorRoles(roles)) {
     const existing = htmlElements(parseHtml(roles.get(role)?.editorHtml ?? ''), node => node.tag === 'img');
     if (existing.length !== media[role].length) continue;
     for (const [i, image] of existing.entries()) {
@@ -148,35 +171,53 @@ async function reuseEditorImages(media, roles, uploads, client) {
       if (checked.get(cacheKey)) local.reuseUrl = src;
     }
   }
-  const needed = new Set([...media.procedure, ...media.results].filter(image => !image.reuseUrl).map(image => image.src));
+  const needed = new Set(mediaReferences(media).filter(image => !image.reuseUrl).map(image => image.src));
   return uploads.filter(upload => needed.has(upload.key));
 }
 
 function identifyModules(modules) {
   const roles = new Map();
-  const editors = [];
+  const unnamed = [];
   const seen = new Set();
   for (const mod of modules) {
     const relay = String(mod.relayId);
     if (!/^[1-9]\d*$/.test(relay) || !Number.isSafeInteger(Number(relay)) || seen.has(relay)) fail('Invalid or duplicate module relay ID.');
     seen.add(relay);
     const id = Number(mod.componentId);
+    if (!Number.isSafeInteger(id) || id < 0) fail('Invalid module component number.');
     let role;
-    if (mod.dataType === 'define_data') role = 'materials';
+    if (mod.dataType === 'define_data') {
+      // The same component ID also represents references (3) and arbitrary tables (1).
+      if (id !== 13 || (mod.componentType && Number(mod.componentType)!==2) ||
+          !mod.componentType && /参考文献|自定义表格|references?|custom table/i.test(mod.name)) {
+        fail('Unrecognized table module. The materials table cannot replace a different component.');
+      }
+      role = 'materials';
+    }
     else if (mod.dataType === 'upload_file_data' && (!id || id === 7)) role = 'attachments';
-    else if (mod.dataType === 'editor_data') {
-      const named = /results?|discussion|结果|讨论/i.test(mod.name) ? 'results'
-        : /procedure|实验操作|实验步骤|实验过程|实验方法/i.test(mod.name) ? 'procedure' : null;
-      role = id === 2 ? 'procedure' : id === 3 ? 'results' : named;
-      if (role && named && named !== role) fail('Conflicting editor role and component ID.');
-      if (!role) { editors.push(mod); continue; }
+    else if (isEditorType(mod.dataType)) {
+      const named = sectionOfEditor(mod.name);
+      const fixed = {2:'procedure',3:'results',12:'abstract'}[id];
+      const typed = {operation_data:'procedure',discuss_data:'results',abstract_data:'abstract'}[mod.dataType];
+      role = fixed || typed || named;
+      if (!role && !id && mod.dataType==='editor_data') { unnamed.push(mod); continue; }
+      if (!role || (id && ![2,3,11,12].includes(id))) fail('Extra editor cannot be safely mapped into this draft.');
+      if (named && named!==role || typed && typed!==role || mod.dataType==='lite_data' && id && id!==11) {
+        fail('Conflicting editor role and component ID.');
+      }
     } else fail('Unrecognized module in whole-record save. Existing modules must be preserved.');
     if (roles.has(role)) fail('Ambiguous target modules. Check the draft layout.');
     roles.set(role, mod);
   }
-  const open = ['procedure', 'results'].filter(role => !roles.has(role));
-  if (editors.length > open.length) fail('Extra editor cannot be safely mapped into this draft.');
-  editors.forEach((mod, i) => roles.set(open[i], mod));
+  // Some older two-editor views omit both component numbers. Infer only the
+  // single remaining role after one editor was positively identified.
+  if (unnamed.length) {
+    const open = ['procedure','results'].filter(s=>!roles.has(s));
+    if (unnamed.length!==1 || open.length!==1 || optionalSections.some(s=>roles.has(s))) {
+      fail('Extra editor cannot be safely mapped into this draft.');
+    }
+    roles.set(open[0],unnamed[0]);
+  }
   return roles;
 }
 
@@ -273,7 +314,7 @@ function checkFiles(files, expected) {
 
 async function reloadEditors(client, roles) {
   const html = {};
-  for (const role of ['procedure', 'results']) {
+  for (const role of editorRoles(roles)) {
     const reply = await client.reloadModule(roles.get(role).relayId, 0);
     if (typeof reply.html !== 'string') fail('Incomplete editor readback.');
     html[role] = extractReloadEditorHtml(reply.html);
@@ -291,10 +332,10 @@ function readbackEvidence(response, parsed) {
     const hasClass = (n,key) => (n.attrs.class || '').split(/\s+/).includes(key);
     if (!completeBaseControls(nodes)) return false;
     const lines = nodes.filter(n => hasClass(n,'modul_line'));
-    const complete = lines.length === 4 && lines.every((line, i) => {
+    const complete = lines.length === parsed.modules.length && lines.length>=4 && lines.every((line, i) => {
       const children = htmlElements(line), mod = parsed.modules[i];
       if (!mod || !children.some(n => n.attrs['data-type'] === mod.dataType)) return false;
-      if (mod.dataType === 'editor_data') return children.some(n => n.tag === 'script' && hasClass(n,'tinymce_textarea'));
+      if (isEditorType(mod.dataType)) return children.some(n => n.tag === 'script' && hasClass(n,'tinymce_textarea'));
       if (mod.dataType === 'define_data') return mod.defineHeaders.length >= 6 && mod.defineRows.every(r => r.length === 6);
       return mod.dataType === 'upload_file_data';
     });
@@ -304,10 +345,10 @@ function readbackEvidence(response, parsed) {
     sources.filter(v => typeof v.tempData === 'string').map(v => decodeTempData(v.tempData))[0];
   if (!wire || !['title','keywords'].every(k => typeof wire.base_data[k] === 'string')) return false;
   const modules = Object.values(wire.module_data).flat(1);
-  const complete = modules.length === 4 && modules.every((m,i) => {
+  const complete = modules.length === parsed.modules.length && modules.length>=4 && modules.every((m,i) => {
     const type = parsed.modules[i]?.dataType;
     const data = m[type] ?? m.data;
-    if (type === 'editor_data') return [m.editorHtml,data?.html,data].some(v => typeof v === 'string');
+    if (isEditorType(type)) return [m.editorHtml,data?.html,data].some(v => typeof v === 'string');
     if (type === 'upload_file_data') return [m.uploadedFiles,data?.file_data,data?.files,data].some(Array.isArray);
     return type === 'define_data' && parsed.modules[i].defineHeaders.length >= 6 &&
       [m.defineRows,data?.rows,data?.field_value,data].some(Array.isArray);
@@ -320,7 +361,7 @@ async function verifyDraft(client, read, before, payload, expectedHtml, rows, ex
   const actualRoles = identifyModules(after.modules);
   const expectedRoles = identifyModules(before.modules);
   const ids = list => list.map(mod => String(mod.relayId));
-  if (!isDeepStrictEqual(ids(before.modules), ids(after.modules)) ||
+  if (!isDeepStrictEqual(payload.module_data.map(m=>String(m.info.real_id)), ids(after.modules)) ||
       targets.some(({ role }) => String(actualRoles.get(role)?.relayId) !== String(expectedRoles.get(role)?.relayId))) {
     fail('Readback module order or identity differs from the saved draft.');
   }
@@ -338,24 +379,25 @@ async function verifyDraft(client, read, before, payload, expectedHtml, rows, ex
   checkFiles(files, expectedFiles);
   const editors = {};
   const contents = reloaded ?? await reloadEditors(client, actualRoles);
-  for (const role of ['procedure', 'results']) {
+  for (const role of editorRoles(actualRoles)) {
     const actual = inspectEditor(contents[role], client.baseUrl);
     if (!isDeepStrictEqual(inspectEditor(expectedHtml[role], client.baseUrl), actual)) fail('Readback editor text, table layout, typography, image URLs or links differ.');
     editors[role] = actual.metrics;
   }
   return {
     materialRows: rows.length, attachments: files.length, uploadedFiles: files, editors,
-    tables: editors.procedure.tables + editors.results.tables, images: editors.procedure.images + editors.results.images,
+    tables: Object.values(editors).reduce((n,m)=>n+m.tables,0), images: Object.values(editors).reduce((n,m)=>n+m.images,0),
   };
 }
 
 export async function publishDocxHeadless(options = {}) {
   const state = {writing:false};
   const started = Date.now();
-  emitLog(options.onLog, 'info', 'publish.start');
+  const action = options.previewOnly === true ? 'preview' : 'publish';
+  emitLog(options.onLog, 'info', action+'.start');
   try {
     const report = await publish(options, state);
-    emitLog(options.onLog, 'info', 'publish.done', {durationMs:Date.now()-started, verified:report.verified === true});
+    emitLog(options.onLog, 'info', action+'.done', {durationMs:Date.now()-started, verified:report.verified === true});
     return report;
   }
   catch (error) {
@@ -364,13 +406,21 @@ export async function publishDocxHeadless(options = {}) {
       emitLog(options.onLog, 'error', 'publish.failed', {durationMs:Date.now()-started});
       fail('写入过程中需要再次验证。请核对当前页和附件后继续。');
     }
-    emitLog(options.onLog, 'error', 'publish.failed', {durationMs:Date.now()-started});
+    emitLog(options.onLog, 'error', action+'.failed', {durationMs:Date.now()-started});
     throw error;
   }
 }
 
 async function publish(options, state) {
+  if (options.previewOnly !== undefined && typeof options.previewOnly !== 'boolean') fail('Invalid preview mode.');
+  if (options.skipUnchanged !== undefined && typeof options.skipUnchanged !== 'boolean') fail('Invalid duplicate-save setting.');
+  if (options.previewOnly && (options.createNewPage || options.repairMaterialsRelayId !== undefined)) {
+    fail('Read-only preview requires an existing draft and cannot repair modules.');
+  }
   const { bundle, directory } = await loadBundle(options);
+  const requested = targets.filter(t=>!optionalSections.includes(t.role) || hasContent(bundle,t.role));
+  const preserved = new Map();
+  const inserted = new Set();
   const media = prepareMedia(bundle, options.imageUrlMap ?? {});
   let uploads = await readPendingImages(media, directory);
   const attachments = await prepareAttachments(options);
@@ -379,25 +429,33 @@ async function publish(options, state) {
   for (const key of ['title', 'keywords']) {
     const value = options[key] ?? bundle.metadata?.[key];
     if (value != null && typeof value !== 'string') fail('Draft title and keywords must be strings.');
-    if (options[key] != null || value) overrides[key] = value;
+    if (!options.keepTargetMetadata && (options[key] != null || value)) overrides[key] = value;
   }
   function editorContent(preflight = false) {
-    return {
-      procedure: replaceSources(bundle.procedureHtml, media.procedure, media.urls, preflight),
-      results: replaceSources(bundle.resultsHtml, media.results, media.urls, preflight),
-    };
+    return bySection(role=>preserved.get(role) ??
+      replaceSources(bundle[role+'Html'] ?? '', media[role], media.urls, preflight));
   }
   function makePayload(baseData, modules, roles, html, pendingModules) {
     const base = { ...baseData, title: overrides.title ?? baseData.title ?? '', keywords: overrides.keywords ?? baseData.keywords ?? '' };
     if (!Object.hasOwn(base, 'company_id') && options.companyId != null) base.company_id = String(options.companyId);
     const ordered = modules.map(mod => [mod, targets.find(target => roles.get(target.role) === mod)]);
+    if (ordered.some(([,target])=>!target)) fail('Unrecognized module in whole-record save.');
     for (const target of pendingModules) {
       ordered.push([{ relayId: ordered.length + 1 }, target]);
+    }
+    // Position newly added sections next to their peers without changing the
+    // relative order of any modules that were already in the draft.
+    for (const target of targets.filter(t=>inserted.has(t.role))) {
+      const index = ordered.findIndex(([,item])=>item===target);
+      if (index<0) fail('Draft modules were not mounted. Re-read the draft before retrying.');
+      const [added] = ordered.splice(index,1);
+      const next = ordered.findIndex(([,item])=>targets.indexOf(item)>targets.indexOf(target));
+      ordered.splice(next<0 ? ordered.length : next,0,added);
     }
     return { base_data: base, module_data: ordered.map(([mod, target], i) => makeModule(mod, target, i + 1, rows, html)) };
   }
   function checkSize(baseData, modules, roles, pendingModules) {
-    const references = [...media.procedure, ...media.results].filter(ref => ref.local && !ref.reuseUrl && !media.urls.has(ref.src));
+    const references = mediaReferences(media).filter(ref => ref.local && !ref.reuseUrl && !media.urls.has(ref.src));
     // An ampersand can become five UTF-8 bytes in an HTML attribute. Reserve
     // the complete bound per occurrence, including repeated uses in both editors.
     const unknownBytes = references.length * 5 * MAX_UPLOADED_IMAGE_URL_BYTES + pendingModules.length * 1024;
@@ -406,7 +464,7 @@ async function publish(options, state) {
   // New records and damaged material modules may require a write before any
   // view exists. Size-check the complete local content before those writes too.
   if (options.createNewPage === true || options.repairMaterialsRelayId !== undefined) {
-    checkSize({experiment_id: options.expId ?? '', book_id: options.bookId ?? ''}, [], new Map(), targets);
+    checkSize({experiment_id: options.expId ?? '', book_id: options.bookId ?? ''}, [], new Map(), requested);
   }
   const authSession = options.authSession ?? ((options.credentials || options.account || options.password) && createAuthSession(options));
   const client = options.client ?? createInElnClient({...options, authSession});
@@ -444,7 +502,7 @@ async function publish(options, state) {
   if (repairRelay !== undefined) {
     const relayId = recordId(repairRelay);
     if (!/^[1-9]\d*$/.test(relayId) || !Number.isSafeInteger(Number(relayId))) fail('Invalid materials relay ID.');
-    const moduleData = makeModule({ relayId }, targets[0], 1, rows);
+    const moduleData = makeModule({ relayId }, materialTarget, 1, rows);
     state.writing = true;
     await client.saveSingleModule({ expId, moduleData });
   }
@@ -454,8 +512,50 @@ async function publish(options, state) {
     fail('The repaired relay does not match the materials module in the draft.');
   }
   if (options.reuseExistingImages === true) uploads = await reuseEditorImages(media, roles, uploads, client);
-  const missing = targets.filter(target => !roles.has(target.role));
+  const missing = requested.filter(target => !roles.has(target.role));
+  // An interrupted run can leave our empty, named editors appended below
+  // Attachments. Reuse those slots in reading order. Never move populated
+  // editors, custom names or a blank module with no local replacement.
+  const attachmentIndex=draft.modules.indexOf(roles.get('attachments'));
+  for (const spec of requested) {
+    const mod=roles.get(spec.role);
+    if (attachmentIndex>=0 && mod && optionalSections.includes(spec.role) &&
+        draft.modules.indexOf(mod)>attachmentIndex && mod.name===spec.name &&
+        Number(mod.componentId)===spec.componentId && !mod.editorHtml?.trim()) inserted.add(spec.role);
+  }
+  for (const role of optionalSections) {
+    if (!roles.has(role) || hasContent(bundle,role)) continue;
+    if (options.compactSections===true) fail('Compact layout conflicts with existing optional modules.');
+    // Absence of a local section is never a request to blank an existing editor.
+    const existing = roles.get(role);
+    const {html} = await client.reloadModule(existing.relayId,0);
+    if (!html?.trim() || extractReloadEditorHtml(html)!==existing.editorHtml) {
+      fail('Incomplete optional editor readback. Check the record before retrying.');
+    }
+    preserved.set(role,existing.editorHtml);
+  }
   checkSize(draft.base_data, draft.modules, roles, missing);
+  if (options.previewOnly) {
+    // End the read-only path before the first add, image upload or save.
+    // Report just the planned changes, without copying any draft text.
+    const html=editorContent(true);
+    const changed=editorRoles(roles).filter(role=>!preserved.has(role) &&
+      !isDeepStrictEqual(inspectEditor(roles.get(role).editorHtml ?? '',client.baseUrl),inspectEditor(html[role],client.baseUrl)));
+    if (roles.has('materials') && !isDeepStrictEqual(roles.get('materials').defineRows,rows)) changed.push('materials');
+    const names=new Set((roles.get('attachments')?.uploadedFiles ?? []).map(f=>f.fileName));
+    const planned=attachments.filter(file=>{
+      if (!options.allowDuplicateAttachmentNames && names.has(file.fileName)) return false;
+      names.add(file.fileName);
+      return true;
+    });
+    const metadata=['title','keywords'].filter(k=>k in overrides && draft.base_data[k]!==overrides[k]);
+    const clear=changed.filter(s=>s==='materials' ? rows.length===0 : !html[s].trim());
+    return client.assertSafeResult({
+      previewOnly:true, saved:false, verified:false, expId,tabName:draft.tabName,
+      add:missing.map(m=>m.role),changed,clear,metadata,preservedSections:[...preserved.keys()],
+      imagesToUpload:uploads.length,attachmentsToUpload:planned.length,attachmentsSkipped:attachments.length-planned.length,
+    });
+  }
   for (const [i, target] of missing.entries()) {
     state.writing = true;
     await client.addModule({ expId, name: target.name, componentId: target.componentId,
@@ -468,20 +568,22 @@ async function publish(options, state) {
     }
     const newRoles = identifyModules(updated.modules);
     for (const [role, original] of roles) {
-      if (String(newRoles.get(role)?.relayId) !== String(original.relayId) ||
-          !isDeepStrictEqual(original.uploadedFiles, newRoles.get(role)?.uploadedFiles)) fail('Existing module changed while adding draft modules.');
+      if (!isDeepStrictEqual(original,newRoles.get(role))) fail('Existing module changed while adding draft modules.');
     }
+    if (newRoles.size!==roles.size+missing.length || missing.some(t=>!newRoles.has(t.role))) fail('Draft modules were not mounted. Re-read the draft before retrying.');
+    for (const target of missing) if (optionalSections.includes(target.role)) inserted.add(target.role);
     draft = updated;
     roles = newRoles;
     checkSize(draft.base_data, draft.modules, roles, []);
   }
-  if (roles.size !== targets.length) fail('Draft modules were not mounted. Re-read the draft before retrying.');
+  if (roles.size !== requested.length + preserved.size || requested.some(t=>!roles.has(t.role))) fail('Draft modules were not mounted. Re-read the draft before retrying.');
   for (const upload of uploads) {
     state.writing = true;
     const { url } = await client.uploadEditorImage(upload);
     media.urls.set(upload.key, url);
   }
   const html = editorContent();
+  for (const role of optionalSections) if (!roles.has(role)) delete html[role];
   const payload = makePayload(draft.base_data, draft.modules, roles, html, []);
   const originalFiles = roles.get('attachments').uploadedFiles;
   const boundNames = new Set(originalFiles.map(file => file.fileName));
@@ -495,6 +597,7 @@ async function publish(options, state) {
     return true;
   });
   const beforeEditors = authSession && await reloadEditors(client, roles);
+  if (beforeEditors && [...preserved].some(([role,html])=>beforeEditors[role]!==html)) fail('Existing module changed while preparing the draft.');
   if (attachmentsSkipped.length) emitLog(options.onLog, 'warn', 'publish.skipped', {count:attachmentsSkipped.length});
   async function verify(readDraft, files, reloaded) {
     const started = Date.now();
@@ -506,6 +609,25 @@ async function publish(options, state) {
     } finally {
       emitLog(options.onLog, verified ? 'info' : 'error', 'publish.readback', {verified,durationMs:Date.now()-started});
     }
+  }
+  const details = {expId,tabName:draft.tabName, modulesAdded:missing.length, imagesUploaded:uploads.length,
+    sections:editorRoles(roles), preservedSections:[...preserved.keys()], attachmentsUploaded:0, attachmentsSkipped};
+  // An identical save can still create an audit entry. Use exact HTML here,
+  // since the more permissive display comparison ignores some formatting.
+  if (options.skipUnchanged && !state.writing && !toUpload.length &&
+      isDeepStrictEqual(payload.base_data,draft.base_data) &&
+      isDeepStrictEqual(roles.get('materials').defineRows,rows) &&
+      details.sections.every(role=>roles.get(role).editorHtml===html[role])) {
+    const independent = beforeEditors ?? await reloadEditors(client,roles);
+    const fresh = await readComplete();
+    const latest = identifyModules(fresh.modules);
+    if (!evidence.has(draft) || details.sections.some(role=>independent[role]!==html[role] ||
+        latest.get(role)?.editorHtml!==html[role])) {
+      fail('Editor view and reload disagree. Check the record before retrying.');
+    }
+    const readback = await verify(()=>fresh,originalFiles,independent);
+    return client.assertSafeResult({...details, unchanged:true, saved:false, verified:true,
+      receiptConfirmed:false, receiptRecovered:false, readback});
   }
   async function reconcile() {
     if (!beforeEditors) fail('Original draft contents are unavailable for comparison.');
@@ -519,7 +641,7 @@ async function publish(options, state) {
         !isDeepStrictEqual(snapshot(current), snapshot(draft)) || current.tabName !== draft.tabName ||
         !Object.hasOwn(current.base_data, 'title') || !Object.hasOwn(current.base_data, 'keywords') ||
         originalFiles.some(f => !f.fileId || !f.fileName)) fail('Incomplete or changed draft after login.');
-    for (const role of ['procedure', 'results']) {
+    for (const role of editorRoles(roles)) {
       if (actualRoles.get(role).editorHtml !== reloaded[role]) fail('Editor view and reload disagree.');
     }
     const comparable = { ...current, base_data: comparisonBase(current.base_data) };
@@ -535,7 +657,7 @@ async function publish(options, state) {
         isDeepStrictEqual(comparisonEvidence(evidence.get(current)), comparisonEvidence(evidence.get(draft)))) return 'unchanged';
     fail('Draft changed partially or concurrently after login. Inspect the page before retrying.');
   }
-  let receiptConfirmed = true, receiptRecovered = false;
+  let receiptConfirmed = true, receiptRecovered = false, receiptHttpStatus;
   try {
     state.writing = true;
     const receipt = checkDraftAcknowledgement(await client.saveExperimentDraft(payload, {reconcile}), expId);
@@ -545,11 +667,12 @@ async function publish(options, state) {
     if (!(error instanceof DraftSaveUnconfirmedError)) throw error;
     if (options.verify === false) fail(error.message);
     receiptConfirmed = false;
+    receiptHttpStatus=error.httpStatus;
   }
-  emitLog(options.onLog, receiptConfirmed ? 'info' : 'warn', 'publish.receipt', {receiptConfirmed,receiptRecovered});
-  const summary = { saved: receiptConfirmed || receiptRecovered ? true : null, receiptConfirmed, receiptRecovered,
-    verified: false, expId, tabName:draft.tabName, modulesAdded: missing.length, imagesUploaded: uploads.length,
-    attachmentsUploaded: 0, attachmentsSkipped };
+  emitLog(options.onLog, receiptConfirmed || receiptRecovered ? 'info' : 'warn', 'publish.receipt',
+    {receiptConfirmed,receiptRecovered,httpStatus:receiptHttpStatus});
+  const summary = { ...details, saved: receiptConfirmed || receiptRecovered ? true : null, receiptConfirmed, receiptRecovered,
+    ...(receiptHttpStatus ? {receiptHttpStatus} : {}), verified: false };
   let readback;
   if (!receiptConfirmed || toUpload.length) {
     try { readback = await verify(readComplete, originalFiles); }
@@ -596,7 +719,9 @@ async function cliOptions(args) {
   try {
     ({ values } = parseArgs({ args, options: {
       ...Object.fromEntries(strings.map(name => [name, { type: 'string' }])), verify: { type: 'boolean' },
-      'reuse-existing-images': { type: 'boolean' },
+      'reuse-existing-images': { type: 'boolean' }, 'skip-unchanged': { type: 'boolean' },
+      'compact-sections': { type: 'boolean' },
+      'preview-only': { type: 'boolean' }, 'keep-target-metadata': { type: 'boolean' },
       'create-new-page':{type:'boolean'}, 'attach-docx':{type:'boolean'}, 'attachment':{type:'string', multiple:true},
       'mfa-stdin':{type:'boolean'},
     } }));
@@ -607,6 +732,8 @@ async function cliOptions(args) {
     cookieFilePath: values['cookie-file'], cookieHeader: values.cookie, outDir: values['out-dir'],
     title: values.title, keywords: values.keywords, companyId: values['company-id'], verify: values.verify ?? true,
     repairMaterialsRelayId: values['repair-materials-relay'], reuseExistingImages: values['reuse-existing-images'],
+    compactSections:values['compact-sections'], skipUnchanged:values['skip-unchanged'],
+    previewOnly:values['preview-only'], keepTargetMetadata:values['keep-target-metadata'],
     expNum:values['exp-num'], bookId:values['book-id'], createNewPage:values['create-new-page'], attachDocx:values['attach-docx'],
     extraAttachmentPaths:values.attachment, originalDocxPath:values['original-docx'], authBase:values['auth-base'],
   };
