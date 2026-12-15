@@ -15,6 +15,7 @@ $sources = @(
     'src\ineln-headless-publisher.mjs','src\ineln-targets-attachments.mjs',
     'src\credential-store.mjs','src\ai-transport.mjs', 'src\local-ai-assistant.mjs','src\local-gui-server.mjs','src\ineln-mcp-server.mjs',
     'src\pdf-record-compiler.mjs','src\record-blocks.mjs','src\record-sections.mjs','src\runtime-logger.mjs','prompts\agent.md',
+    'src\record-tools.mjs','prompts\eln-organize\SKILL.md',
     'ui\index.html','ui\style.css','ui\app.js','docs\使用说明-发给同门.md','docs\round-two-usage.md'
 )
 $copies = [ordered]@{}
@@ -42,8 +43,8 @@ $destination = (Resolve-Path -LiteralPath $destination).Path
 $createdDirectories = @()
 $writtenFiles = @()
 try {
-    foreach ($folder in @('runtime', 'src', 'ui', 'docs', 'prompts')) {
-        $directory = New-Item -ItemType Directory -Path $destination -Name $folder
+    foreach ($folder in @('runtime', 'src', 'ui', 'docs', 'prompts', 'prompts\eln-organize')) {
+        $directory = New-Item -ItemType Directory -Path (Join-Path $destination $folder)
         $createdDirectories += $directory.FullName
     }
     $exe = Join-Path $destination $launcherName

@@ -8,6 +8,8 @@
     "start": "node src/local-gui-server.mjs --open",
     "serve": "node src/local-gui-server.mjs",
     "mcp": "node src/ineln-mcp-server.mjs",
+    "mcp:organize": "node src/ineln-mcp-server.mjs --organize-only",
+    "evaluate:organizer": "node scripts/evaluate-organizer.mjs",
     "test": "node --test --test-isolation=none test/*.test.mjs",
     "build:portable": "node scripts/build-portable-dist.mjs",
     "release:pack": "node scripts/package-release.mjs",

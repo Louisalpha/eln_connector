@@ -14,6 +14,26 @@ export function materialColumnIndices(headers) {
   });
 }
 
+// Only omit a source table when every value has an unambiguous destination
+// in the native grid. Data tables, recipes, captions and embedded figures stay.
+export function isInventoryTable(indices, rows, inMaterials) {
+  const name=indices.indexOf(0);
+  return name>=0 && (inMaterials || indices.length===6) && rows.length>0 &&
+    !indices.includes(-1) && new Set(indices).size===indices.length &&
+    rows.every(row=>row.length<=indices.length && row[name]?.trim());
+}
+
+// Only consume a literal labelled list or an explicit inventory bullet. A
+// sentence containing qualifiers stays in the prose for semantic handling.
+export function inventoryNames(line,inMaterials=false) {
+  const label=/^(?:(?:实验)?(?:材料(?:与仪器)?|试剂|仪器|耗材)|materials?(?: and instruments?)?|reagents?|instruments?|equipment)\s*[:：]\s*(.+)$/i.exec(line);
+  const bullet=inMaterials && /^(?:[-*]\s+|[•·▪]\s*)(.+)$/.exec(line);
+  const body=(label || bullet)?.[1]?.trim();
+  if (!body || /[。！？!?，\n\r]|[.](?:\s|$)/.test(body)) return null;
+  const names=body.split(/[、;；]/).map(value=>value.trim()).filter(Boolean);
+  return names.length && names.every(name=>name.length<=80)?names:null;
+}
+
 const presets = {
   'nucleic-acid': [
     'Sample', 'Conc. (ng/μL)', 'A260/A280', 'A260/A230',

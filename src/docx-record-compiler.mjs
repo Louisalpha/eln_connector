@@ -3,10 +3,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { attr, children, descend, openPackage, parseXml } from './docx-package.mjs';
-import { materialColumnIndices, renderTable } from './table-renderer.mjs';
+import { inventoryNames, isInventoryTable, materialColumnIndices, renderTable } from './table-renderer.mjs';
 
 const materialHeaders = ['Name', 'Batch No.', 'Specifications', 'Item / model', 'Manufacturer.', 'Remarks'];
-const summaryHeaders = ['Step', 'Section Heading', 'Documented Column / Gel', 'Pooled Fractions / Notes'];
 const metadataLabels = {
   title: /^(?:title|experiment|(?:experiment|record|project) (?:title|name)|标题|实验|实验名称|项目名称)$/i,
   researcher: /^(?:researchers?|experimenter|operator|研究者|研究人员|实验人员|实验人)$/i,
@@ -16,7 +15,7 @@ const metadataLabels = {
 };
 const resultHeading = /^(?:(?:experimental?|purification|experimental purification)\s+)?results?(?:\s*(?:and|&|\/|与)\s*(?:discussion|analysis|observations?))?$|^(?:实验|纯化)?结果(?:分析|与讨论|与分析)?$/i;
 const materialHeading = /^(?:(?:experimental?\s+)?(?:materials?|reagents?|instruments?|equipment|consumables?|chromatography columns?)(?:(?:\s*(?:and|&|\/|,)\s*)(?:materials?|reagents?|instruments?|equipment|consumables?))*)$|^(?:实验)?(?:材料|试剂|仪器|耗材|层析柱)(?:[、与和及\/](?:材料|试剂|仪器|耗材|设备))*$/i;
-import { bySection, lineRole, renderSections, sectionHeading, sectionSpecs } from './record-sections.mjs';
+import { bySection, dailyBundle, lineRole, materialColumns, readingOrder, renderSections, sectionHeading } from './record-sections.mjs';
 const procedureHeading = /^(?:experimental?\s+)?(?:procedures?|methods?|protocols?|workflow|schedule|buffer preparation)$|^(?:实验)?(?:步骤|方法|流程|日程|缓冲液配制)$/i;
 const technique = /chromatograph|affinity|size.exclusion|gel filtration|ion.exchange|SDS[ -]?PAGE|\b(?:IMAC|IEX|SEC|HIC|FPLC|PAGE)\b|层析|凝胶过滤|电泳|亲和纯化|分子筛/i;
 // Share the same product grammar between prose extraction and whole-line headings.
@@ -298,6 +297,11 @@ function createRecord(buffer, fileName) {
   const output = bySection(()=>[]);
   const {procedure,results} = output;
   const bucket = role => output[role] ?? procedure;
+  function consumeInventoryTitle(area) {
+    const title=bucket(area).at(-1);
+    if (title?.kind==='p' && title.parts.every(part=>typeof part==='string') &&
+        materialHeading.test(headingLabel(title.text))) bucket(area).pop();
+  }
   const stages = [];
   const observations = new Map();
   const hasResults = blocks.some(block => block.kind === 'p' && resultHeading.test(headingLabel(block.text)));
@@ -344,6 +348,7 @@ function createRecord(buffer, fileName) {
     if (block.kind === 'table') {
       const indices = materialColumnIndices(block.rows[0]);
       const recipe = recipes.get(block);
+      let inGrid=false;
       if (recipe && area === 'materials') {
         for (const cells of block.rows.slice(recipe.headerIndex + 1)) {
           const name = cells[recipe.name];
@@ -354,6 +359,7 @@ function createRecord(buffer, fileName) {
           recipeReagents.set(key, reagent);
         }
       } else if (indices.includes(0) && (area === 'materials' || indices.some(value => value > 0))) {
+        inGrid=!block.photos.length && isInventoryTable(indices,block.rows.slice(1),area==='materials');
         for (const cells of block.rows.slice(1)) {
           const row = materialHeaders.map(() => '');
           cells.forEach((value,index) => { if (indices[index] >= 0) row[indices[index]] = value; });
@@ -367,7 +373,8 @@ function createRecord(buffer, fileName) {
         if (row.length === 2) inspect(row.join(': '));
         for (const cell of row) inspect(cell);
       }
-      bucket(area).push(block);
+      if (inGrid) consumeInventoryTitle(area);
+      else bucket(area).push(block);
       continue;
     }
     const text = block.text;
@@ -423,12 +430,19 @@ function createRecord(buffer, fileName) {
       if (modelHeading && stage) phaseKey = 'Stage ' + stage.number + ' / ' + stage.heading;
       else if (number || matchedTechnique) phaseKey = number ? 'Step ' + number : heading.toLowerCase();
     }
-    const list = /^(?:materials?|reagents?|instruments?|equipment|材料|试剂|仪器)\s*[:：]\s*(.+)$/i.exec(text);
-    if (area === 'materials' && !directRole && !recipeCaption && !isMaterials && !block.level && text && !list && !products.length) {
+    const list = inventoryNames(text,area==='materials');
+    if (list) {
+      for (const name of list) addMaterial([name,'','','','','']);
+      if (block.parts.every(part=>typeof part==='string') &&
+          list.every(name=>materialsByName.get(materialKey(name))?.some(row=>row[0]===name))) {
+        consumeInventoryTitle(area);
+        continue;
+      }
+    }
+    if (area === 'materials' && !directRole && !recipeCaption && !isMaterials && !block.level && text && !list && !products.length && !/[。！？]/.test(text)) {
       const value = text.replace(/^[•·▪]\s*/, '');
       if (!/^(?:column|层析柱)\s*[:：]/i.test(value)) addMaterial([value,'','','','','']);
     }
-    if (list) for (const name of list[1].split(/[;；、]/)) addMaterial([name.trim(),'','','','','']);
     inspect(text, products);
     // In an unheaded narrative, keep the observation and its following image
     // together for the existing post-pass below.
@@ -457,7 +471,10 @@ function createRecord(buffer, fileName) {
       audit.add('已按关键词将疑似实验结果归入结果区，请核对');
     }
   }
-  return { metadata, materialsRows, media, byId, audit, ...output, stages };
+  const roles=new Map();
+  for (const [role,entries] of Object.entries(output)) for (const entry of entries) roles.set(entry,role);
+  const order=blocks.map(block=>roles.get(block)).filter(Boolean);
+  return { metadata, materialsRows, media, byId, audit, ...output, stages,order };
 }
 
 function tableHtml(columns, rows, audit) {
@@ -476,7 +493,7 @@ function imageUrl(mapping, keys) {
 }
 
 function renderRecord(record, imageUrlMap, offlineFiles = false) {
-  const { metadata, materialsRows, media, byId, stages } = record;
+  const { metadata, materialsRows, media, byId } = record;
   const audit = new Set(record.audit);
   function image(reference) {
     const found = byId.get(reference.id);
@@ -522,16 +539,9 @@ function renderRecord(record, imageUrlMap, offlineFiles = false) {
     return '<p style="' + paragraphStyle + '">' + content + '</p>';
   }
   const html = renderSections(record,blockHtml);
-  let {resultsHtml} = html;
-  if (stages.length > 1) {
-    const rows = stages.map(({number,heading,columns,notes}) => [number,heading,[...columns].join('\n'),[...notes].join('\n')]);
-    resultsHtml += '\n<h3>' + fontSpan('Purification Step Overview') + '</h3>\n' + tableHtml(summaryHeaders,rows,audit);
-  }
+  // Import diagnostics are for the operator and must not become experimental observations.
   const auditNotes = [...audit];
-  resultsHtml += '\n<h3>' + fontSpan('Record Cross-Check Notes') + '</h3>\n' + (auditNotes.length
-    ? '<ul>' + auditNotes.map(note => '<li>' + fontSpan(esc(note)) + '</li>').join('') + '</ul>'
-    : '<p>' + fontSpan('未检测到需自动提示的项目。') + '</p>');
-  return { metadata, materialsRows, ...html, resultsHtml, media, auditNotes };
+  return { metadata, materialsRows, ...html, ...readingOrder(record.order), media, auditNotes };
 }
 
 export function compileDocxBuffer(buffer, { fileName = 'record.docx', imageUrlMap = {}, localMediaReferences = false } = {}) {
@@ -539,18 +549,15 @@ export function compileDocxBuffer(buffer, { fileName = 'record.docx', imageUrlMa
 }
 
 function preview(bundle) {
-  const { metadata,materialsRows,procedureHtml,resultsHtml } = bundle;
-  const values = [['Keywords',metadata.keywords],['Researcher',metadata.researcher],
-    ['Start Date',metadata.startDate],['End Date',metadata.endDate]];
+  const {metadata,materialsRows,abstractHtml,procedureHtml,resultsHtml}=dailyBundle(bundle);
+  const values = [['关键词',metadata.keywords],['实验人',metadata.researcher],
+    ['开始日期',metadata.startDate],['结束日期',metadata.endDate]];
   return '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + esc(metadata.title) + '</title></head><body style="font-family: Times New Roman, SimSun, serif;">' +
     '<h1>' + fontSpan(esc(metadata.title)) + '</h1><dl>' + values.map(([key,value]) => '<dt>' + key + '</dt><dd>' + fontSpan(esc(value)) + '</dd>').join('') +
-    '</dl><h2>Materials</h2>' + tableHtml(materialHeaders,materialsRows,new Set()) +
-    sectionSpecs.map(({role,name,required})=>{
-      const html = bundle[role+'Html'];
-      const label = role==='procedure'?'Procedure':role==='results'?'Results':name;
-      return required || html ? '<h2>'+esc(label)+'</h2>'+(html??'') : '';
-    }).join('') + '</body></html>\n';
+    '</dl>'+(abstractHtml?'<h2>摘要</h2>'+abstractHtml:'')+
+    '<h2>材料与仪器</h2>' + tableHtml(materialColumns,materialsRows,new Set()) +
+    '<h2>实验操作</h2>'+procedureHtml+'<h2>结果与讨论</h2>'+resultsHtml+'</body></html>\n';
 }
 
 async function checkOutput(target, directory) {

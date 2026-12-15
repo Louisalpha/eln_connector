@@ -17,6 +17,7 @@ export const PORTABLE_SOURCES = Object.freeze([
   'src/ineln-headless-publisher.mjs', 'src/ineln-targets-attachments.mjs',
   'src/credential-store.mjs', 'src/ai-transport.mjs', 'src/local-ai-assistant.mjs', 'src/local-gui-server.mjs', 'src/ineln-mcp-server.mjs',
   'src/pdf-record-compiler.mjs', 'src/record-blocks.mjs', 'src/record-sections.mjs', 'src/runtime-logger.mjs', 'prompts/agent.md',
+  'src/record-tools.mjs', 'prompts/eln-organize/SKILL.md',
   'ui/index.html', 'ui/style.css', 'ui/app.js', 'docs/使用说明-发给同门.md', 'docs/round-two-usage.md',
 ]);
 
@@ -123,7 +124,7 @@ export function buildPortableDist({ nodePath = process.execPath, outDir = defaul
     } else if (readdirSync(destination).some(name => name !== path.basename(lock))) {
       throw new Error('请使用空的输出目录：' + destination);
     }
-    for (const folder of ['runtime', 'src', 'ui', 'docs', 'prompts']) {
+    for (const folder of ['runtime', 'src', 'ui', 'docs', 'prompts', 'prompts/eln-organize']) {
       const dir = path.join(destination, folder);
       if (update && lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
       mkdirSync(dir);

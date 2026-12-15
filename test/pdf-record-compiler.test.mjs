@@ -38,7 +38,7 @@ test('PDF materials follow reordered column headers, retain repeated batches and
   const b = compilePdfBuffer(w.bytes());
   assert.deepEqual(b.materialsRows,[['蓝纸','A7','37 mm','P-2','虚构纸厂','裁边'],
     ['纸盒','','','','',''],['蓝纸','B8','39 mm','','','']]);
-  assert.match(b.procedureHtml,/firstRow/);
+  assert.doesNotMatch(b.procedureHtml,/firstRow|蓝纸|实验材料/);
 });
 
 test('traditional xref reads page fonts/CMap, transformed form, coordinate table, RGB predictor PNG and manual annotation text', () => {

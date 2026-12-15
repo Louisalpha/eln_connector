@@ -1,31 +1,44 @@
-// The two original editors remain mandatory. Optional sections are only mounted
-// for supplied content. IDs 11 and 12 are the ELN's text and abstract components.
-// In particular, component 1 is a chemistry widget, not a design editor.
+// These are semantic roles for the AI and editor. A role is not a request to
+// mount an ELN widget. Type 11 is only recognised when reading an old template.
 export const sectionSpecs = Object.freeze([
-  {role:'abstract',   prefix:'A', label:'摘要',         componentId:12, name:'Abstract'},
-  {role:'purpose',    prefix:'O', label:'实验目的',     componentId:11, name:'Experimental Purpose'},
-  {role:'design',     prefix:'D', label:'实验设计',     componentId:11, name:'Experimental Design'},
-  {role:'procedure',  prefix:'P', label:'实验步骤',     componentId:2,  name:'Experimental Procedure', required:true},
-  {role:'results',    prefix:'R', label:'结果与讨论',   componentId:3,  name:'Results & Discussion', required:true},
-  {role:'conclusion', prefix:'C', label:'结论',         componentId:11, name:'Conclusion'},
-  {role:'references', prefix:'F', label:'参考文献',     componentId:11, name:'References (text)'},
-].map(Object.freeze));
+  {role:'abstract',   prefix:'A', label:'摘要',         componentId:12},
+  {role:'purpose',    prefix:'O', label:'实验目的',     componentId:11},
+  {role:'design',     prefix:'D', label:'实验设计',     componentId:11},
+  {role:'procedure',  prefix:'P', label:'实验操作',     componentId:2, required:true},
+  {role:'results',    prefix:'R', label:'结果与讨论',   componentId:3, required:true},
+  {role:'conclusion', prefix:'C', label:'结论',         componentId:11},
+  {role:'references', prefix:'F', label:'参考文献',     componentId:11},
+].map(spec=>Object.freeze({...spec,name:spec.label})));
+export const materialColumns = Object.freeze(['名称','批号','规格','货号 / 型号','生产厂家','备注']);
+export const legacyTextRoles = Object.freeze(sectionSpecs.filter(s=>s.componentId===11).map(s=>s.role));
 export const sections = Object.freeze(sectionSpecs.map(s=>s.role));
+export const nativeGroups = Object.freeze({
+  overview:Object.freeze(['abstract','purpose','design']),
+  discussion:Object.freeze(['results','conclusion','references']),
+});
+export const chatScopes=Object.freeze(['all','materials',...sections,...Object.keys(nativeGroups)]);
+export const nativeRole=role=>nativeGroups.overview.includes(role)?'abstract':
+  nativeGroups.discussion.includes(role)?'results':role;
 export const optionalSections = Object.freeze(sectionSpecs.filter(s=>!s.required).map(s=>s.role));
 export const sectionLabels = Object.freeze(Object.fromEntries(sectionSpecs.map(s=>[s.role,s.label])));
 export const prefix = Object.freeze(Object.fromEntries(sectionSpecs.map(s=>[s.role,s.prefix])));
 export const validBlockId = value => typeof value === 'string' && /^[AODPRCF][1-9]\d{0,8}$/.test(value);
 export const allBlocks = doc => sections.flatMap(s=>doc[s+'Blocks'] ?? []);
 export const bySection = fn => Object.fromEntries(sections.map(s=>[s,fn(s)]));
+// The offline preview may have separated interleaved observations and
+// instructions. Keep the reading order for the first semantic pass only.
+export function readingOrder(roles) {
+  return roles.some((s,i)=>i && sections.indexOf(s)<sections.indexOf(roles[i-1])) ? {recordReadingOrder:roles} : {};
+}
 export const editorFields = Object.freeze(sections.map(s=>s+'Html'));
 export const isEditorType = type => ['editor_data','operation_data','discuss_data','abstract_data','lite_data'].includes(type);
 
 const titles = [
   ['abstract', /^(?:(?:实验|研究)?摘要|abstract|executive summary)$/i],
   ['purpose', /^(?:(?:实验|研究|本次实验)?(?:目的|目标|背景|原理|背景与目的|目的与意义|目的与原理)|(?:experiment(?:al)? |study )?(?:aims?|objectives?|purpose|background|principles?))$/i],
-  ['design', /^(?:(?:实验|研究)?(?:设计|设计与分组|方案|计划|思路|分组|分组与对照|对照设置|设计方案|预期结果|变量与对照)|(?:experiment(?:al)? |study )?(?:design|plan|rationale|hypothesis|groups?(?: and controls?)?|expected results?))$/i],
+  ['design', /^(?:(?:实验|研究)?(?:设计|设计与分组|目的[与和及]设计|方案|计划|思路|分组|分组与对照|对照设置|设计方案|预期结果|变量与对照)|(?:experiment(?:al)? |study )?(?:design|purpose (?:and|&) design|plan|rationale|hypothesis|groups?(?: and controls?)?|expected results?))$/i],
   ['materials', /^(?:(?:实验)?(?:材料|试剂|仪器|耗材)(?:[与和及、/](?:材料|仪器|试剂|耗材|设备))*|(?:experiment(?:al)? )?(?:materials?|reagents?|instruments?)(?: (?:and|&) (?:instruments?|reagents?|materials?))?)$/i],
-  ['procedure', /^(?:(?:实验|实际|操作|实验操作)?(?:过程|操作|流程|方法|步骤|记录过程)|(?:experiment(?:al)? )?(?:procedures?|methods?|protocols?|workflow|steps?|operations?))$/i],
+  ['procedure', /^(?:(?:实验|实际|操作|实验操作)?(?:过程|操作|流程|方法|步骤|记录过程)|(?:实验)?(?:材料与方法|方法与步骤)|(?:experiment(?:al)? )?(?:procedures?|methods?|protocols?|workflow|steps?|operations?|materials (?:and|&) methods?))$/i],
   ['results', /^(?:(?:实验)?(?:结果(?:分析|与分析|与讨论|及讨论|和讨论|与观察)?|现象|观察结果|实测结果|讨论|结果讨论|偏差与异常|数据分析)|(?:experiment(?:al)? )?(?:results?|observations?|discussion|findings)(?: (?:and|&|\/) (?:discussion|analysis|observations?))?)$/i],
   ['conclusion', /^(?:(?:实验|研究|本次实验)?(?:结论|小结|总结|结论与展望|总结与展望)|(?:experiment(?:al)? )?(?:conclusions?|summary|conclusions? and outlook))$/i],
   ['references', /^(?:参考文献(?:（文本）)?|参考资料|文献引用|references?(?: \(text\))?|bibliography|literature cited)$/i],
@@ -33,10 +46,13 @@ const titles = [
 
 // Require a whole label, or a label followed by a colon. "Design" inside a
 // sample name and "expected result" inside an observation must not switch tabs.
+function withoutNumber(value) {
+  return value.trim().replace(/^#{1,6}\s+/, '')
+    .replace(/^(?:第[一二三四五六七八九十\d]+[章节部分]+|\d+(?:\.\d+)*\s+|[（(]?(?:[一二三四五六七八九十]+|\d+(?:\.\d+)*|[IVX]+)[.、)）．](?!\d))\s*/i,'');
+}
 export function sectionHeading(value) {
   if (typeof value !== 'string') return;
-  const line = value.trim().replace(/^#{1,6}\s+/, '')
-    .replace(/^(?:第[一二三四五六七八九十\d]+[章节部分]+|\d+(?:\.\d+)*\s+|[（(]?(?:[一二三四五六七八九十]+|\d+(?:\.\d+)*|[IVX]+)[.、)）．](?!\d))\s*/i,'');
+  const line = withoutNumber(value);
   const m = /^([^:：\n]{1,55})(?:[:：]\s*([\s\S]*))?$/.exec(line);
   if (!m) return;
   const name = m[1].trim().replace(/^\*\*|\*\*$/g,'').replace(/^[【[]|[】\]]$/g,'').trim().replace(/\s+/g,' ');
@@ -65,6 +81,40 @@ export function renderSections(parts, render = s=>s) {
     const html = (parts[role] ?? []).map(render).join('\n');
     return required || html.trim() ? [[role+'Html',html]] : [];
   }));
+}
+
+// Hoist a standalone label supplied by Word or the model into the native heading.
+// Do not rewrite the user's body text, links, figure captions or table cells.
+function cleanHeading(role,html,onLabel,index=0) {
+  const m=/^(\s*<(h[1-6]|p)(?:\s[^>]*)?>\s*(?:<span(?:\s[^>]*)?>\s*)?)([^<>]{1,64})(\s*(?:<\/span>\s*)?<\/\2>)([\s\S]*)$/i.exec(html);
+  if (!m) return html;
+  const name=withoutNumber(m[3].replaceAll('&amp;','&'));
+  const match=sectionHeading(name);
+  if (!match || match.inline || nativeRole(match.role)!==nativeRole(role)) return html;
+  if (/^(?:摘要|abstract|实验操作|实验步骤|实验过程|实验方法|操作步骤|(?:experiment(?:al)? )?(?:procedures?|steps|operations?)|(?:实验)?结果与讨论|results (?:and|&) discussion|(?:实验)?目的[与和及]设计|实验目的|实验设计|目的|设计|(?:experiment(?:al)? )?(?:purpose|design|purpose (?:and|&) design|objectives?))[:：]?$/i.test(name)) {
+    onLabel?.(role,index,'');
+    const rest=m[5].trimStart();
+    return rest && index<8 ? cleanHeading(role,rest,onLabel,index+1) : rest;
+  }
+  if (!/^(?:(?:experimental |experiment )?(?:conclusions?|references?)|references? \(text\))$/i.test(name)) return html;
+  const text=sectionLabels[match.role];
+  onLabel?.(role,index,text);
+  return m[1]+text+m[4]+m[5];
+}
+
+// The workbench and the publisher use exactly the same native editor bodies.
+export function dailyBundle(bundle,onLabel) {
+  const copy={...bundle};
+  const part=role=>{
+    const html=bundle[role+'Html'] ?? '';
+    if (legacyTextRoles.includes(role)) delete copy[role+'Html'];
+    return html.trim() ? cleanHeading(role,html,onLabel) : '';
+  };
+  const join=roles=>roles.map(part).filter(Boolean).join('\n');
+  copy.abstractHtml=join(nativeGroups.overview);
+  copy.procedureHtml=part('procedure');
+  copy.resultsHtml=join(nativeGroups.discussion);
+  return copy;
 }
 
 export function compactBundle(bundle) {

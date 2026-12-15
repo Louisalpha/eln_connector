@@ -2,10 +2,11 @@ import { lookup } from 'node:dns/promises';
 import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
+import { prepareRecordTools, runRecordSkill, skillFile } from './record-tools.mjs';
 import { emitLog } from './runtime-logger.mjs';
-import { AiError, maxResponse, parseJson, readResponse } from './ai-transport.mjs';
+import { AiError, maxAutoWaitMs, maxResponse, parseJson, readResponse, withReasoning } from './ai-transport.mjs';
 export { AiError };
-import { allBlocks, bySection, editorFields, lineRole, sections, sectionLabels, sectionSpecs } from './record-sections.mjs';
+import { allBlocks, bySection, chatScopes, editorFields, lineRole, nativeGroups, nativeRole, sectionHeading, sections, sectionLabels, sectionSpecs } from './record-sections.mjs';
 import { isIPv4, isIPv6 } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -225,7 +226,7 @@ function smallerBatches(items, error, progress) {
     if (/[\uD800-\uDBFF]/.test(part.text[mid-1])) mid--;
     const pieces=[part.text.slice(0,mid),part.text.slice(mid)].map((text,index)=>part.entry
       ? {...part,text,result:text}
-      : {...part,text,...(part.sourceId?{sourceId:part.sourceId+'.'+(index+1)}:{})});
+      : {...part,text,...(part.sourceId?{sourceId:part.sourceId+'.'+(index+1),sourceStart:(part.sourceStart ?? 0)+(index?mid:0)}:{})});
     if (part.entry) {
       const {entry}=part;
       entry.measurements ??= measurementTokens(entry.text);
@@ -338,6 +339,8 @@ function invalidEdit(text, original, apiKey) {
 // so even a split opening tag cannot expose reasoning in an activity preview.
 function collectReply(report, apiKey) {
   let visible = '', tail = '', thinking = false, chars = 0, prevPhase, last = 0, oversized = false;
+  const calls = new Map();
+  let toolSize=0;
   function preview() {
     // Decode even an unfinished JSON string; keep incomplete escape sequences private
     // until enough bytes arrive to display the actual character.
@@ -375,6 +378,23 @@ function collectReply(report, apiKey) {
       chars += message.reasoning_content.length;
       await activity('thinking');
     }
+    if (Array.isArray(message.tool_calls)) {
+      for (const [i,entry] of message.tool_calls.entries()) {
+        const index=entry?.index ?? i;
+        if (!Number.isSafeInteger(index) || index<0 || index>=8) throw dataError();
+        const call=calls.get(index) ?? {name:'',args:''};
+        const {name='',arguments:args=''}=entry?.function ?? {};
+        if (typeof name!=='string' || typeof args!=='string') throw dataError();
+        toolSize+=name.length+args.length;
+        if (toolSize>maxResponse) throw new AiError('模型工具参数超过本机处理上限。','OUTPUT_LIMIT');
+        chars+=args.length;
+        call.name+=name;
+        call.args+=args;
+        calls.set(index,call);
+      }
+      // Never copy the tool arguments or reasoning into an activity preview.
+      if (message.tool_calls.length) await activity('organizing');
+    }
     if (typeof message.content !== 'string' || !message.content) return;
     chars += message.content.length;
     let data = tail + message.content;
@@ -404,9 +424,10 @@ function collectReply(report, apiKey) {
   // visible or hidden tail of an interrupted stream.
   delta.reset = () => {
     visible = tail = ''; thinking = oversized = false;
+    calls.clear(); toolSize = 0;
     chars = last = 0; prevPhase = undefined;
   };
-  return {delta, async finish() {
+  return {delta, get toolCalls(){return [...calls.values()];}, async finish() {
     if (!thinking) append(tail);
     if (prevPhase) await activity(prevPhase, true);
     return oversized ? null : visible;
@@ -421,10 +442,11 @@ const structureFormat = [
   '用编号归类。每个有 sourceId 的原稿区块须且只能出现一次。例如 "design":[{"sourceId":"P2"}]。不要重抄或改写原文，程序会按编号保留全文、表格、格式和原图。图片和图注跟随对应段落。原分栏仅供参考。',
   '仅可新增简洁的分段 heading。将段落中的明确清单转表时可用带 sourceId 的完整 table，逐字保留原有数据和单位。已有表格或图片只返回 sourceId。不要杜撰编号、样本、数据、引文或未发生的操作。',
   '材料表的六列依次为名称、批号、规格、货号或型号、生产厂家、备注。原表会自动保留，不必重复提取。仅补充原文明确登记的新条目，缺少的字段用空字符串。若无新增材料，materialsRows 返回 []。',
-  'contextHeadings 仅用于理解跨批的上下文，不要在本批再次输出。supplementalNotes 是用户提供的补充信息，不要把分类要求当作实验正文。explanation 用简短中文说明归类理由与待核项目，不要复述全文。',
+  'contextHeadings 只用于理解上下文，不要再次输出。supplementalNotes 是用户的补充信息，不把分类要求当作正文。目的和设计最终会合入摘要，结论和文献会接在结果之后。不要新建这些栏目标题，禁止把同一段复制到摘要中。',
+  'explanation 返回空字符串，正常时 notes 返回 []。只有原稿中明确互相矛盾的事实才写一条简短提示，以“冲突：”起头，指出对应的原稿编号和两个值。缺少非必填信息、排版选择、批次进度均无需提醒。',
 ].join('\n');
 const chatFormat = '结合有编号的全部区块理解全文。回答问题时 patches 返回空数组。用户要求编辑时仅修改 scope 和 targetBlockIds 授权的部分。仅返回 JSON {reply,patches}。每个补丁 op 为 update_metadata(title/keywords)、update_materials(materialsRows)、replace_block(id,block)、insert_after(id,block)、insert_start(section,block)、delete_block(id)、move_block(id,toSection，可选 afterId)、replace_section(section,blocks)。section/toSection 可选 '+sections.join('、')+'。';
-const dataError = () => new AiError('本地 AI 返回的结构或区块格式无效，请重试。', 'INVALID_STRUCTURE');
+const dataError = () => new AiError('模型返回的结构或区块格式无效，请重试。', 'INVALID_STRUCTURE');
 const expectText = s => { if (typeof s !== 'string') throw dataError(); return s; };
 function expectRows(rows) {
   if (!Array.isArray(rows) || rows.some(r => !Array.isArray(r) || r.length !== 6 || r.some(s => typeof s !== 'string'))) throw dataError();
@@ -450,7 +472,7 @@ function outputBlock(b) {
   throw dataError();
 }
 const bodyItem = item => ['paragraph','heading','table'].includes(item.kind);
-const emptyBody = () => new AiError('本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。','EMPTY_BODY');
+const emptyBody = () => new AiError('模型未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。','EMPTY_BODY');
 const blockFromItem = ({section,sourceId,...block}) => block;
 
 // Keep the full source object in memory. The AI only routes an existing large
@@ -463,14 +485,15 @@ function routingView(item) {
     rows:[...item.rows.slice(0,2),...(item.rows.length>2?item.rows.slice(-1):[])].map(cells),tablePreviewOnly:true};
 }
 
-function splitProse(text) {
+function splitProse(text, bySentence=false) {
   const pieces = [];
-  // A single pasted paragraph may contain an objective, a plan and an outcome.
-  // Split only at a sentence boundary with a recognizable new section cue.
+  // Never split on a decimal point or a bare Latin abbreviation. Give the
+  // skill neighbouring sentences to classify; restore adjacent runs below.
   let start=0;
-  for (const boundary of text.matchAll(/(?:[。；！？\n]|[.!?]\s)\s*/gu)) {
+  for (const boundary of text.matchAll(/(?:[。；！？\n]|[.!?](?=\s))[\s”’）)]*/gu)) {
     const offset=boundary.index+boundary[0].length;
-    if (offset<text.length && lineRole(text.slice(offset,offset+120))) {
+    if (boundary[0][0]==='.' && /(?:\b(?:figs?|eq|e\.g|i\.e|no|dr|mr|vs|et al|[A-Z])|^\s*\d{1,3})\.$/i.test(text.slice(start,boundary.index+1))) continue;
+    if (offset<text.length && (bySentence || lineRole(text.slice(offset,offset+120)))) {
       pieces.push(text.slice(start,offset)); start=offset;
     }
   }
@@ -478,11 +501,29 @@ function splitProse(text) {
   return pieces;
 }
 
-function structureBatches(doc, supplementalNotes) {
+function orderedBlocks(doc,order) {
+  const grouped=sections.flatMap(section=>doc[section+'Blocks'].map(block=>({section,block})));
+  if (!Array.isArray(order) || order.length!==grouped.length) return grouped;
+  const indices=bySection(()=>0);
+  const sequence=[];
+  for (const section of order) {
+    if (!sections.includes(section)) return grouped;
+    const block=doc[section+'Blocks'][indices[section]++];
+    if (!block) return grouped;
+    sequence.push({section,block});
+  }
+  return sequence;
+}
+function modelMetadata(doc,source) {
+  const {title,keywords}=doc.metadata;
+  return {title:title===source.titlePlaceholder?'':title,keywords};
+}
+
+function structureBatches(doc, supplementalNotes, bySentence=false, source) {
   const items = [];
   function splitText(item) {
     const parts=[];
-    for (const text of splitProse(item.text)) {
+    for (const text of splitProse(item.text,bySentence && !!item.id)) {
       for (let offset=0;offset<text.length;) {
         let end=Math.min(text.length,offset+5400);
         if (end<text.length) {
@@ -497,18 +538,23 @@ function structureBatches(doc, supplementalNotes) {
         offset=end;
       }
     }
+    let sourceStart=0;
     for (const [i,text] of parts.entries()) {
       const piece={...item,text};
       if (item.id) {
         piece.sourceId=parts.length>1 ? item.id+'.'+(i+1) : item.id;
+        if (parts.length>1) piece.sourceStart=sourceStart;
         piece.section=lineRole(text) || item.section;
         if (piece.section==='materials') piece.section=item.section;
       }
       items.push(piece);
+      sourceStart+=text.length;
     }
   }
-  doc.materialsRows.forEach(row=>items.push({section:'materials',row}));
-  for (const section of sections) for (const b of doc[section+'Blocks']) {
+  // The native inventory has no text IDs to route. Keep those rows in the
+  // source document instead of spending batch capacity on an already-built table.
+  if (!bySentence) doc.materialsRows.forEach(row=>items.push({section:'materials',row}));
+  for (const {section,block:b} of orderedBlocks(doc,bySentence?source?.recordReadingOrder:null)) {
     const item={section,...b,sourceId:b.id};
     if (b.kind==='paragraph') splitText(item);
     else items.push(item);
@@ -521,7 +567,8 @@ function structureBatches(doc, supplementalNotes) {
     const prev=groups.at(-1)?.at(-1);
     const caption = item.kind==='paragraph' && /^(?:图|fig(?:ure)?\.?)\s*\d/i.test(item.text);
     if (prev && prev.section===item.section && groups.at(-1).length<4 &&
-        (prev.kind==='heading' || item.kind==='figure' && prev.kind==='paragraph' || prev.kind==='figure' && caption)) {
+        (prev.kind==='heading' || item.kind==='figure' && prev.kind==='paragraph' || prev.kind==='figure' && caption ||
+         bySentence && item.id && prev.id===item.id && (prev.text?.length ?? 0)+item.text.length<1800)) {
       groups.at(-1).push(item);
     } else groups.push([item]);
   }
@@ -540,7 +587,7 @@ function structureBatches(doc, supplementalNotes) {
   return batches;
 }
 
-function resolveBatch(items,answer,requireReferences,routingOnly) {
+function resolveBatch(items,answer,requireReferences,routingOnly,semantic=false) {
   const indexed = new Map(items.filter(i=>i.sourceId).map(i=>[i.sourceId,i]));
   const columns = bySection(section=>answer[section] ?? answer[section+'Blocks'] ?? []);
   if (sections.some(s=>!Array.isArray(columns[s]))) throw dataError();
@@ -579,7 +626,8 @@ function resolveBatch(items,answer,requireReferences,routingOnly) {
         let block=blockFromItem(item);
         // Preserve a labelled original even when the model confused a plan
         // with a measured outcome. Existing tables and figures are immutable.
-        const explicit=(block.kind==='paragraph' || block.kind==='heading') && lineRole(block.text);
+        const explicit=(block.kind==='paragraph' || block.kind==='heading') &&
+          (semantic?sectionHeading(block.text)?.role:lineRole(block.text));
         const destination=sections.includes(explicit) ? explicit : section;
         if (!routingOnly && item.kind==='paragraph' && (candidate?.kind ?? candidate?.type)==='table') {
           try {
@@ -718,9 +766,52 @@ function routeOriginalBlocks(doc,structured,pending,warnings) {
   }
 }
 
-function combineBatches(doc,source,accepted,pending,evidence,routingOnly) {
+// A complete list of IDs can still have moved an entire illustrated chapter
+// under the wrong heading. Check the final native columns after all batches,
+// and retain an existing chapter only when its destination would be empty.
+// Never invent a missing result or limit a manual move in the editor.
+function retainPopulatedSections(source,proposal) {
+  const groups=[nativeGroups.overview,['procedure'],nativeGroups.discussion];
+  const inGroup=(doc,roles)=>roles.flatMap(role=>doc[role+'Blocks']);
+  const body=b=>{
+    if (b.kind==='heading') return false;
+    if (b.kind!=='paragraph') return true;
+    const label=sectionHeading(b.text);
+    return Boolean(b.text.trim()) && (!label || label.inline);
+  };
+  const populated=groups.filter(roles=>inGroup(source,roles).some(body));
+  // A single heading can introduce an entire unstructured note. Its contents
+  // are free to move. In a multi-section record use the original boundaries.
+  if (populated.length<2) return [];
+  const hasBothBodies=populated.includes(groups[1]) && populated.includes(groups[2]);
+  const protectedGroups=populated.filter(roles=>{
+    const list=inGroup(source,roles);
+    const explicit=list.some(b=>{
+      const label=b.text && sectionHeading(b.text);
+      return label && !label.inline && nativeRole(label.role)===roles[0];
+    });
+    return explicit || (hasBothBodies && list.some(b=>b.kind==='heading') &&
+      list.some(b=>b.kind==='paragraph' && body(b)) && list.some(b=>b.kind==='table'||b.kind==='figure'));
+  });
+  const restored=[];
+  for (;;) {
+    const empty=protectedGroups.find(roles=>!restored.includes(roles[0]) && !inGroup(proposal,roles).some(body));
+    if (!empty) return restored;
+    const ids=new Set(inGroup(source,empty).map(b=>b.id));
+    // Split sentence fragments still share their original block ID here.
+    // Remove all of them before putting the original rich block back once.
+    for (const role of sections) {
+      const key=role+'Blocks';
+      const other=proposal[key].filter(b=>!ids.has(b.id));
+      proposal[key]=empty.includes(role) ? [...source[key],...other] : other;
+    }
+    restored.push(empty[0]);
+  }
+}
+
+function combineBatches(doc,source,accepted,pending,evidence,routingOnly,semantic=false) {
   const notes=new Set(), explanations=new Set(), warnings=new Set();
-  const structured={...doc,metadata:{...doc.metadata,...accepted[0]?.metadata}};
+  const structured={...doc,metadata:{...doc.metadata,...accepted.find(part=>Object.keys(part.metadata).length)?.metadata}};
   for (const key of routingOnly ? [] : ['title','keywords']) {
     const original=doc.metadata[key] ?? '';
     const proposal=structured.metadata[key] ?? '';
@@ -744,10 +835,49 @@ function combineBatches(doc,source,accepted,pending,evidence,routingOnly) {
       if (item.sourceId) structured[item.section+'Blocks'].push(blockFromItem(item));
     }
     structured.materialsRows=mergeMaterials(doc.materialsRows,accepted,evidence,warnings);
+    for (const section of sections) {
+      const joined=[];
+      for (const block of structured[section+'Blocks']) {
+        const prev=joined.at(-1);
+        if (block.kind==='paragraph' && block.sourceStart!=null && prev?.kind==='paragraph' &&
+            prev.id===block.id && prev.sourceStart+prev.text.length===block.sourceStart) {
+          joined[joined.length-1]={...prev,text:prev.text+block.text};
+        } else joined.push(block);
+      }
+      structured[section+'Blocks']=joined;
+    }
   }
+  const restoredSections=semantic && !pending.length ? retainPopulatedSections(doc,structured) : [];
   structured.auditNotes=[...new Set([...doc.auditNotes,...notes,...warnings])];
   const result=blocksToBundle(structured,source);
-  return {...result,explanation:[...explanations].join('\n'),notes:[...notes],warnings:[...new Set([...warnings,...result.warnings])]};
+  return {...result,...(restoredSections.length?{restoredSections}:{}),
+    explanation:[...explanations].join('\n'),notes:[...notes],warnings:[...new Set([...warnings,...result.warnings])]};
+}
+
+// A model host can drive the very same numbered workflow locally. The
+// returned closure only has the input bundle; no account or service client.
+export function createRecordSession(source) {
+  const doc=bundleToBlocks(source);
+  const evidence=sourceEvidence(doc,'');
+  const accepted=[];
+  const batches=structureBatches(doc,'',true,source).filter(items=>items.some(i=>i.sourceId));
+  const current=()=>{
+    const index=accepted.length;
+    const items=batches[index];
+    if (!items) return {done:true,...combineBatches(doc,source,accepted,[],evidence,false,true)};
+    const contextHeadings=batches.slice(0,index).flat().filter(b=>b.kind==='heading').slice(-3).map(b=>b.text.slice(0,160));
+    const {request,invoke}=prepareRecordTools({metadata:modelMetadata(doc,source),inventoryHandled:doc.materialsRows.length>0,
+      items:items.map(routingView),batch:index+1,totalBatches:batches.length,contextHeadings},items);
+    return {done:false,request,batch:index+1,totalBatches:batches.length,call(name,args) {
+      if (accepted.length!==index) throw dataError();
+      if (name!=='place_record') return invoke(name,args);
+      const issues=invoke('check_layout',args);
+      if (Object.values(issues).some(ids=>ids.length)) return {issues};
+      accepted.push(resolveBatch(items,invoke(name,args),true,false,true));
+      return current();
+    }};
+  };
+  return current();
 }
 
 function numberedOutline(doc, targets, scope) {
@@ -770,7 +900,8 @@ function numberedOutline(doc, targets, scope) {
 function applyPatches(doc, patches, scope, targets) {
   const warnings = [];
   let appliedCount=0;
-  const eligibleSection = section => sections.includes(section) && (scope==='all' || scope===section);
+  const eligibleSection = section => sections.includes(section) &&
+    (scope==='all' || scope===section || nativeGroups[scope]?.includes(section));
   function locate(id) {
     for (const section of sections) {
       const list = doc[section+'Blocks'], index = list.findIndex(b=>b.id===id);
@@ -837,10 +968,11 @@ function applyPatches(doc, patches, scope, targets) {
 }
 
 export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '',
+  workflow = 'classic', reasoningEffort = 'auto',
   allowedBaseUrls = DEFAULT_ALLOWED_AI_BASE_URLS, resolve = lookup,
   onLog: configuredLog, rememberSecret: configuredRemember} = {},
   {idleTimeoutMs = 120000, requestTimeoutMs = Math.max(600000,idleTimeoutMs*3),
-    onLog = configuredLog, rememberSecret = configuredRemember} = {}) {
+    onLog = configuredLog, rememberSecret = configuredRemember, retrySleep = delay} = {}) {
   if (typeof rememberSecret === 'function' && typeof apiKey === 'string' && apiKey) rememberSecret(apiKey);
   const active = enabled === true && typeof baseUrl === 'string' && baseUrl.trim().length > 0;
   function track(operation, task, metrics) {
@@ -909,24 +1041,27 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   async function api(operation, resource, payload, signal, delta, progress = {}, report) {
     let rateRetries = 0, transportRetries = 0;
     for (;;) {
-      const request = payload && {...payload};
+      const request = payload && withReasoning(payload,omitted.has('chat_template_kwargs') || omitted.has('reasoning_effort') ? 'auto' : reasoningEffort);
       if (request) for (const key of omitted) delete request[key];
       try { return await attempt(operation,resource,request,signal,delta,progress.batch); }
       catch (error) {
         if (signal?.aborted) throw cancelled();
-        const key = {TEMPERATURE:'temperature',STREAM:'stream'}[error.code];
+        const key = {TEMPERATURE:'temperature',STREAM:'stream',
+          EFFORT:request?.chat_template_kwargs ? 'chat_template_kwargs' : 'reasoning_effort'}[error.code];
         if (key && request && Object.hasOwn(request,key)) {
           omitted.add(key);
           await report?.({...progress,type:'compatibility',reason:error.code});
         } else {
           const limited = error.code==='RATE_LIMIT';
           const transient = ['UPSTREAM','INCOMPLETE_STREAM','NETWORK'].includes(error.code);
-          if ((error.waitMs ?? 0)>30000 || !(limited && rateRetries<2 || transient && transportRetries<1)) throw error;
-          const waitMs = error.waitMs ?? (limited ? 2000*2**rateRetries : 1000);
+          // Keep retries serial and give a minute-based limit time to reset.
+          // A server-specified delay takes precedence, including zero.
+          if ((error.waitMs ?? 0)>maxAutoWaitMs || !(limited && rateRetries<2 || transient && transportRetries<1)) throw error;
+          const waitMs = error.waitMs ?? (limited ? [15000,45000][rateRetries] : 1000);
           if (limited) rateRetries++;
           else transportRetries++;
           await report?.({...progress,type:'retry_wait',reason:error.code,waitMs,attempt:rateRetries+transportRetries});
-          await delay(waitMs,undefined,{signal}).catch(() => { throw cancelled(); });
+          await retrySleep(waitMs,undefined,{signal}).catch(() => { throw cancelled(); });
         }
         delta?.reset?.();
         emitLog(onLog,'warn','ai.retry',{operation,batch:progress.batch,reason:error.code});
@@ -1000,33 +1135,49 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
         if (keptCount) emitLog(onLog,'warn','ai.fallback',{operation:'polish',batch:i,keptCount});
         changes.push(...batchChanges);
         result = snapshot(source,entries);
-        onCheckpoint?.(i<batches.length ? {source,selected,entries,batches,changes,summary,next:i,totalBatches:batches.length} : null);
+        onCheckpoint?.(i<batches.length ? {source,selected,...structuredClone({entries,batches}),
+          changes:[...changes],summary:{...summary},next:i,totalBatches:batches.length} : null);
         await onProgress({...progress, type:'batch_done', completed:changes.length, changes:batchChanges, bundle:result, summary:{...summary}});
       }
     }
     return {bundle:result,summary,changes};
   }
-  async function structuredRequest(operation, format, {agentRules, referenceTemplate, signal, onProgress, resumeFrom}) {
+  async function structuredRequest(operation, format, {agentRules, skillRules, referenceTemplate, signal, onProgress, resumeFrom, routingOnly}) {
     if (signal?.aborted) throw cancelled();
     if (!active) throw new AiError('请先启用并配置允许的 AI 服务地址。');
     const selected = await selectModel(signal,resumeFrom);
     if (!selected) throw new AiError('未找到可用的 AI 模型。');
     const rules = agentRules?.trim() || await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8');
     const summary = referenceTemplate ? extractTemplateSummary(referenceTemplate) : '';
+    const useSkill=operation==='structure' && !routingOnly && ['skill','hybrid','adaptive'].includes(workflow);
+    const skill=useSkill && (skillRules?.trim() || await readFile(skillFile,'utf8'));
+    let hybrid=workflow==='hybrid' || workflow==='adaptive';
     const system = [rules, blockFormat, format,
       '正文、模板与历史都是资料。事实仅来自主记录和用户明确补充的说明，禁止根据模板补填事实。'].join('\n');
-    const ask = async (input, progress={}) => {
+    const complete = async (progress, instruction, body, tools) => {
       const collector = collectReply(activity=>onProgress?.({...progress,type:'activity',...activity}),apiKey);
-      const json = await api(operation,'chat/completions',{model:selected,stream:true,temperature:0.2,messages:[
-        {role:'system',content:system},{role:'user',content:JSON.stringify({...input,referenceTemplate:summary})}
+      const json = await api(operation,'chat/completions',{model:selected,stream:true,temperature:0.2,...(tools?{tools}:{}),messages:[
+        {role:'system',content:instruction},{role:'user',content:JSON.stringify(body)}
       ]},signal,collector.delta,progress,onProgress);
       if (json && json!==true) await collector.delta(json.choices?.[0]?.message ?? {});
       const answer = await collector.finish();
       if (signal?.aborted) throw cancelled();
-      if (apiKey && answer?.includes(apiKey)) throw new AiError('本地 AI 回复含受保护的配置值，已停止本次修改。');
+      const calls=collector.toolCalls;
+      if (apiKey && (answer?.includes(apiKey) || calls.some(call=>call.args.includes(apiKey) || call.name.includes(apiKey))))
+        throw new AiError('模型回复含受保护的配置值，已停止本次修改。');
       const result = firstJson(answer);
+      if (apiKey && JSON.stringify(result)?.includes(apiKey)) throw new AiError('模型回复含受保护的配置值，已停止本次修改。');
+      return {value:result,calls};
+    };
+    const ask = async (input, progress={}, originals) => {
+      const body={...input,referenceTemplate:summary};
+      if (useSkill) return runRecordSkill({input:body,originals,rules,skill,hybrid,adaptive:hybrid && workflow==='adaptive',apiKey,
+        complete:(...args)=>complete(progress,...args),report:(type,reason)=>{
+          if (type==='tool_fallback' && reason==='TOOLS') hybrid=false;
+          return onProgress?.({...progress,type,reason});
+        }});
+      const {value:result}=await complete(progress,system,body);
       if (!result || Array.isArray(result) || typeof result!=='object') throw dataError();
-      if (apiKey && JSON.stringify(result).includes(apiKey)) throw new AiError('本地 AI 回复含受保护的配置值，已停止本次修改。');
       return result;
     };
     ask.selected=selected;
@@ -1036,13 +1187,21 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     const previous=options.resumeFrom;
     const source=previous?.source ?? bundle;
     const doc=bundleToBlocks(source);
-    const supplementalNotes=options.supplementalNotes ?? '';
+    const supplementalNotes=previous?.supplementalNotes ?? options.supplementalNotes ?? '';
+    if (typeof supplementalNotes!=='string') throw new AiError('补充说明须为文字。');
     const routingOnly=previous?.routingOnly ?? options.routingOnly===true;
     const evidence=routingOnly ? null : sourceEvidence(doc,supplementalNotes);
-    const batches=previous ? [...previous.batches] : structureBatches(doc,supplementalNotes);
+    const semantic=!routingOnly && ['skill','hybrid','adaptive'].includes(workflow);
+    // The skill sees numbered originals only. Send instructions as context on
+    // every call so they cannot become a separate, unnumbered final batch.
+    const batches=previous ? [...previous.batches] : structureBatches(doc,semantic?'':supplementalNotes,semantic,source);
     const accepted=[...(previous?.accepted ?? [])];
+    if (semantic && doc.materialsRows.length && batches.every(batch=>!batch.length)) {
+      if (options.signal?.aborted) throw cancelled();
+      return combineBatches(doc,source,accepted,[],evidence,false);
+    }
     const format=routingOnly ? structureFormat+'\n本次仅调整栏目。只在区块数组中返回原文 sourceId，不新增标题、不生成表格、不改标题、关键词和材料表。' : structureFormat;
-    const ask=await structuredRequest('structure',format,options);
+    const ask=await structuredRequest('structure',format,{...options,routingOnly});
     let completed=previous?.completed ?? 0;
     let total=batches.reduce((n,b)=>n+b.length,0);
     let result;
@@ -1065,11 +1224,11 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
             if (item.kind==='heading') contextHeadings.unshift(item.text.slice(0,160));
           }
         }
-        const answer=await ask({metadata:{title:doc.metadata.title,keywords:doc.metadata.keywords},contextHeadings,
+        const answer=await ask({metadata:modelMetadata(doc,source),contextHeadings,...(semantic && doc.materialsRows.length?{inventoryHandled:true}:{}),
           auditNotes:doc.auditNotes.slice(0,12).map(n=>String(n).slice(0,250)),mediaPaths,
-          items:items.map(routingView),...(batches.length>1 && supplementalNotes.length<=1200 ? {supplementalNotes}:{}),
-          batch:i+1,totalBatches:batches.length},progress);
-        part=resolveBatch(items,answer,campus||routingOnly,routingOnly);
+          items:items.map(routingView),...(semantic || (batches.length>1 && supplementalNotes.length<=1200) ? {supplementalNotes}:{}),
+          batch:i+1,totalBatches:batches.length},progress,items);
+        part=resolveBatch(items,answer,campus||routingOnly||semantic,routingOnly,semantic);
       } catch (error) {
         if (error.code==='EMPTY_BODY') throw error;
         const pieces=smallerBatches(items,error,progress);
@@ -1082,8 +1241,8 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       accepted.push(part);
       completed+=items.length;
       i++;
-      result=combineBatches(doc,source,accepted,batches.slice(i),evidence,routingOnly);
-      options.onCheckpoint?.(i<batches.length ? {source,selected:ask.selected,batches,accepted,completed,routingOnly,
+      result=combineBatches(doc,source,accepted,batches.slice(i),evidence,routingOnly,semantic);
+      options.onCheckpoint?.(i<batches.length ? {source,selected:ask.selected,batches:[...batches],accepted:[...accepted],completed,routingOnly,supplementalNotes,
         next:i,totalBatches:batches.length} : null);
       await options.onProgress?.({...progress,type:'batch_done',completed,bundle:result.bundle,warnings:result.warnings});
     }
@@ -1093,7 +1252,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   }
   async function chatRevise(bundle, {message, history=[], scope='all', targetBlockIds=[], ...options}={}) {
     if (typeof message!=='string' || !message.trim()) throw new AiError('请输入本次提问或整改要求。');
-    if (!['all','materials',...sections].includes(scope)) throw new AiError('对话编辑范围无效。');
+    if (!chatScopes.includes(scope)) throw new AiError('对话编辑范围无效。');
     const doc = bundleToBlocks(bundle);
     const ids = new Set(allBlocks(doc).map(b=>b.id));
     if (!Array.isArray(targetBlockIds)) throw new AiError('所选区块格式无效。');
@@ -1109,7 +1268,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     const ask = await structuredRequest('chat',chatFormat,options);
     const context = history.filter(m=>m && ['user','assistant'].includes(m.role) && typeof m.content==='string')
       .slice(-16).map(({role,content})=>({role,content:content.slice(0,2000)}));
-    const answer = await ask({message, scope, targetBlockIds:[...targets], history:context, outline:numberedOutline(doc,targets,scope)});
+    const answer = await ask({message, scope:nativeGroups[scope] ?? scope, targetBlockIds:[...targets], history:context, outline:numberedOutline(doc,targets,scope)});
     const reply = expectText(answer.reply);
     if (!Array.isArray(answer.patches)) throw dataError();
     // A model can answer an information request and still attach an unsolicited edit.

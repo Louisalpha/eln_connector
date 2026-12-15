@@ -27,7 +27,7 @@ class Element {
   matches(selector) {
     if (selector === '.layout') return this.attrs.class === 'layout';
     if (selector.startsWith('#')) return this.attrs.id === selector.slice(1);
-    const attr = /^\[([\w-]+)(?:=["']?([\w-]+)["']?)?\](:checked)?$/.exec(selector);
+    const attr = /^\[([\w-]+)(?:=["']?([^\]"']+)["']?)?\](:checked)?$/.exec(selector);
     if (attr) return attr[1] in this.attrs && (!attr[2] || this.attrs[attr[1]] === attr[2]) && (!attr[3] || this.checked);
     return selector === this.tag;
   }
@@ -121,18 +121,22 @@ function workspace(mockFetch, state = {current:false}) {
     assert.ok(element, 'missing page control: ' + id);
     return element;
   };
+  get('aiBase').value='http://console.cfff.fudan.edu.cn/token/v1';
+  get('targetType').value='number';
   const calls = [];
   const fetch = async (url, options) => {
     assert.ok(url.startsWith('/api/'));
     assert.equal(options.headers['X-Local-Token'], 'synthetic-local-token');
     const body = options.headers['Content-Type'] ? JSON.parse(options.body) : undefined;
     calls.push({url, body, method:options.method});
+    if (url === '/api/ai-key/status') return Response.json(state.keyStatus ?? {saved:false,available:true});
     if (url === '/api/credentials/status') return Response.json({saved:false});
     if (url === '/api/workbench') return typeof state === 'function' ? state(options) : Response.json(state);
     return mockFetch(url, body, options);
   };
   runInNewContext(script, {document, fetch, URL:PageURL, Blob, location:{href:'http://127.0.0.1/?token=synthetic-local-token'},
-    scrollTo() {}, setInterval, clearInterval, setTimeout, TextDecoderStream, AbortController}, {filename:'ui/app.js'});
+    scrollTo() {}, setInterval, clearInterval, clearTimeout, setTimeout, TextDecoderStream, AbortController}, {filename:'ui/app.js'});
+  get('aiKey').value='fictional-key';
   return {get, document, calls, downloads, revoked};
 }
 async function until(check) {
@@ -142,6 +146,30 @@ async function until(check) {
   }
   assert.fail('page did not receive the expected event');
 }
+
+test('the same status line shows a cancellable retry countdown and clears once data arrives',async()=>{
+  let stream;
+  const {get}=workspace(async url=>{
+    assert.equal(url,'/api/organize-stream');
+    return new Response(new ReadableStream({start(controller){stream=controller;}}));
+  },{current:true,name:'纸卡.txt',revision:1,bundle:paperBundle,blocks:paperBlocks});
+  await until(()=>get('document').text);
+  get('aiKey').value='fictional-key';
+  const processing=get('retryAi').click();
+  const send=value=>stream.enqueue(new TextEncoder().encode(JSON.stringify(value)+'\n'));
+  try {
+    await until(()=>stream && !get('stopAi').disabled);
+    send({type:'retry_wait',waitMs:15000,reason:'RATE_LIMIT'});
+    await until(()=>get('aiActivity').textContent==='暂时限流，15 秒后重试');
+    assert.equal(get('stopAi').disabled,false);
+    send({type:'retry_wait',waitMs:0,reason:'RATE_LIMIT'});
+    await until(()=>get('aiActivity').textContent==='正在重试');
+    send({type:'activity',phase:'thinking'});
+    await until(()=>get('aiActivity').textContent==='正在思考');
+  } finally {
+    send({type:'done'});stream.close();await processing;
+  }
+});
 
 test('both log downloads stay active while a streaming AI job holds the workbench controls', async () => {
   let stream;
@@ -158,7 +186,7 @@ test('both log downloads stay active while a streaming AI job holds the workbenc
   },{current:true,name:'纸卡.txt',revision:1,bundle:paperBundle,blocks:paperBlocks,logSummary:{total:1,warnCount:0,errorCount:0}});
   await until(()=>get('document').text);
   assert.match(get('logStats').textContent,/已记录 1 条/);
-  get('aiBase').value='http://fictional.local/v1';
+  get('aiKey').value='fictional-key';
   const processing = get('retryAi').click();
   try {
     await until(()=>stream && !get('stopAi').disabled);
@@ -195,9 +223,9 @@ test('workbench renders each NDJSON batch while allowing manual edits, stop and 
     if (url === '/api/organize/cancel') { done({type:'cancelled'}); return Response.json({cancelled:true}); }
     assert.fail('unexpected API call: ' + url);
   });
-  for (const mode of document.querySelectorAll('[name=mode]')) mode.checked = mode.value === 'ai';
-  get('aiBase').value = 'http://fictional.local/v1';
+  get('aiKey').value='fictional-key';
   get('docx').files = [{name:'fictional.docx', lastModified:1}];
+  get('docx').onchange();
   const processing = get('preview').onclick();
   try {
     await until(() => stream && !get('stopAi').disabled);
@@ -213,10 +241,10 @@ test('workbench renders each NDJSON batch while allowing manual edits, stop and 
     const progress = {batch:1, totalBatches:2, section:'实验步骤', completed:0, total:2};
     event({type:'batch_start', ...progress});
     event({type:'activity',phase:'thinking',chars:15});
-    await until(() => /思考.*15/.test(get('aiActivity').textContent));
+    await until(() => /思考/.test(get('aiActivity').textContent));
     event({type:'activity',phase:'writing',chars:40,preview:'Fold carefully.'});
-    await until(() => get('aiSnippet').textContent === 'Fold carefully.');
-    event({type:'batch_done', ...progress, completed:1, bundle:revision,
+    await until(() => get('aiActivity').textContent === '正在生成');
+    event({type:'batch_done', ...progress, completed:1, bundle:revision,resume:{completedBatches:1,totalBatches:2},
       changes:[{section:'实验步骤',before:'Fold.',after:'Fold carefully.',status:'updated'},
         {section:'实验结果',before:'2 cards',after:'2 cards',status:'kept_original',reason:'数值发生变化'}]});
     await until(() => get('document').text.includes('Fold carefully.'));
@@ -224,18 +252,19 @@ test('workbench renders each NDJSON batch while allowing manual edits, stop and 
     assert.equal(get('keywords').value, 'lantern');
     assert.equal(get('rows').querySelector('input').value, 'Edited card');
     assert.equal(get('aiProgress').value, 1);
-    assert.match(get('aiChanges').text, /原稿：Fold\..*AI 润色：Fold carefully\./);
-    assert.match(get('aiChanges').text, /自动保护原稿.*数值发生变化/);
+    assert.equal(get('resumeRow').hidden,true);
+    assert.doesNotMatch(get('aiPanel').text,/剩余内容|未处理|保留原文/);
     await get('stopAi').onclick();
   } finally {
     try { stream?.close(); } catch (error) { if (error.code !== 'ERR_INVALID_STATE') throw error; }
     await processing;
   }
-  assert.match(get('message').textContent, /停止.*保留/);
-  assert.equal(get('retryAi').hidden, false);
+  assert.match(get('aiProgressLabel').textContent, /暂停/);
+  assert.equal(get('resumeRow').hidden,false);
+  assert.match(get('continueAi').textContent,/继续第 2 批/);
   assert.equal(get('publish').disabled, false);
   stream = undefined;
-  const retry = get('retryAi').onclick();
+  const retry = get('continueAi').onclick();
   await until(() => stream);
   done({type:'done',summary:{updated:0,kept_original:0}});
   await retry;
@@ -254,9 +283,12 @@ test('workbench connection test opens MFA, displays typed errors, resends and cl
     if (url === '/api/mfa' && body.code === '1111') return Response.json({error:'邮箱验证码不正确，请重新输入四位验证码。'}, {status:401});
     if (url === '/api/mfa') return Response.json({connected:true,bookCount:3,draftCount:6});
     assert.fail('unexpected API call: ' + url);
-  });
+  },{current:true,name:'纸卡.txt',revision:2,bundle:paperBundle,blocks:paperBlocks});
+  assert.equal(document.querySelector('[data-step="3"]').disabled,true);
+  await until(()=>get('document').text);
+  assert.equal(document.querySelector('[data-step="3"]').disabled,false);
   document.querySelector('[data-step="3"]').onclick();
-  assert.equal(get('step3').hidden, false);
+  assert.equal(get('step3').hidden,false);
   get('account').input('fictional-account');
   get('password').input('paper-secret');
   await get('testAuth').onclick();
@@ -274,7 +306,7 @@ test('workbench connection test opens MFA, displays typed errors, resends and cl
   assert.equal(get('password').value, '');
   assert.match(get('message').textContent, /3 个记录本.*6 项/);
   assert.deepEqual(calls.map(call => call.url),
-    ['/api/credentials/status','/api/workbench','/api/auth/test','/api/mfa','/api/mfa/resend','/api/mfa']);
+    ['/api/credentials/status','/api/ai-key/status','/api/workbench','/api/auth/test','/api/mfa','/api/mfa/resend','/api/mfa']);
 });
 
 const paperBundle = {
@@ -333,28 +365,31 @@ test('text input drives structured preview, cited scope-limited chat, block move
     assert.fail('unexpected API call ' + url);
   });
   get('rawNotes').value = '折叠纸卡。末端齐平。';
-  get('aiBase').value = 'http://fictional.local/v1';
+  get('aiKey').value='fictional-key';
   get('supplementalNotes').value = '以最后一句观察为准。';
-  await get('importText').onclick();
+  get('textTab').onclick(); await get('preview').onclick();
   assert.equal(get('step2').hidden,false);
   assert.equal(get('filename').textContent,'虚构流水账.txt');
   assert.match(get('conversation').text,/确认纸张来源/);
   assert.match(get('document').text,/折叠纸卡/);
   assert.doesNotMatch(get('document').text,/末端齐平/);
   assert.match(get('resultsDocument').text,/末端齐平/);
-  assert.match(get('resultsCount').textContent,/1 个/);
-  get('findBlock').input('P1'); assert.equal(get('blockList').children.length,1);
+  assert.equal(get('audit').hidden,true);
+  get('openEditor').onclick(); get('findBlock').input('P1'); assert.equal(get('blockList').children.length,1);
   get('blockList').querySelectorAll('button')[1].onclick();
   get('chatScope').value = 'procedure'; get('title').input('纸卡人工标题');
-  get('askClassify').onclick(); await get('sendChat').onclick();
-  assert.match(get('conversation').text,/已核对/); assert.match(get('chatStatus').textContent,/0 项/);
+  get('chatInput').value+=' 检查归类'; await get('sendChat').onclick();
+  assert.match(get('conversation').text,/已核对/); assert.equal(get('chatStatus').textContent,'');
   assert.equal(get('chatInput').value,'');
-  get('findBlock').input(''); await get('blockList').querySelector('button').onclick();
-  assert.match(get('resultsCount').textContent,/2 个/); assert.match(get('procedureCount').textContent,/0 个/);
+  get('closeChat').onclick();
+  get('openEditor').onclick();
+  assert.ok(get('blockList').querySelector('details').open);
+  await get('blockList').querySelector('[aria-label="P1 移至"]').onclick();
+  assert.match(get('resultsDocument').text,/折叠纸卡。末端齐平/);
   assert.match(get('document').text,/（本栏暂无内容）/);
   assert.equal(get('undo').disabled,false);
   await get('undo').onclick();
-  assert.match(get('procedureCount').textContent,/1 个/); assert.equal(get('undo').disabled,true);
+  assert.match(get('document').text,/折叠纸卡/); assert.equal(get('undo').disabled,true);
   assert.ok(calls.every(call => !call.url.includes('auth/')));
 });
 
@@ -425,7 +460,7 @@ test('lost NDJSON terminal keeps publishing locked until the authoritative docum
     return loading.promise;
   });
   await until(() => get('document').text);
-  get('aiBase').value = 'http://fictional.local/v1';
+  get('aiKey').value='fictional-key';
   const task = get('retryAi').onclick();
   await until(() => reads === 2);
   assert.equal(get('publish').disabled,true);
@@ -433,7 +468,7 @@ test('lost NDJSON terminal keeps publishing locked until the authoritative docum
   loading.resolve(Response.json(updated));
   await task;
   assert.equal(get('publish').disabled,false);
-  assert.match(get('message').textContent,/连接已中断/);
+  assert.match(get('aiProgressLabel').textContent,/连接中断/);
   assert.match(get('resultsDocument').text,/已保存的观察/);
 });
 
@@ -444,11 +479,11 @@ test('failed stream resync keeps upload disabled even when a form input invalida
     throw new Error('fixture connection closed');
   });
   await until(() => get('document').text);
-  get('aiBase').value = 'http://fictional.local/v1';
+  get('aiKey').value='fictional-key';
   await get('retryAi').onclick();
   get('title').input('保留人工标题');
   assert.equal(get('publish').disabled,true);
-  assert.match(get('message').textContent,/最新预览同步失败/);
+  assert.match(get('aiProgressLabel').textContent,/无法同步最新预览/);
 });
 
 test('cancelled full structure reports retention of the original draft', async () => {
@@ -467,13 +502,14 @@ test('cancelled full structure reports retention of the original draft', async (
     assert.fail(url);
   },state);
   await until(() => get('document').text);
-  get('aiBase').value = 'http://fictional.local/v1';
+  get('aiKey').value='fictional-key';
   const task = get('retryAi').onclick();
   await until(() => stream && !get('stopAi').disabled);
-  assert.match(get('stopAi').textContent,/保留整理前原稿/);
+  assert.ok(!get('stopAi').hidden);
   await get('stopAi').onclick();
   await task;
-  assert.equal(get('message').textContent,'已停止整理，已保留整理前原稿。');
+  assert.equal(get('aiProgressLabel').textContent,'已停止整理');
+  assert.match(get('resumeInfo').textContent,/原稿已保留/);
   assert.match(get('document').text,/折叠纸卡/);
 });
 
@@ -481,13 +517,14 @@ test('a numbered warning locates exactly one block and the move filter shows its
   const blocks={...paperBlocks,procedureBlocks:[{kind:'paragraph',text:'其他纸片',id:'P10'}],designBlocks:[{kind:'paragraph',text:'纸桥分组',id:'P1'}]};
   const bundle={...paperBundle,designHtml:'<p>纸桥分组</p>',auditNotes:['模型漏分，请核对 @P1 的位置。'],
     recordBlockIds:{procedure:['P10'],design:['P1']}};
-  const {get}=workspace(async()=>assert.fail(),{current:true,name:'纸卡.txt',sourceId:'paper',revision:1,bundle,blocks});
-  await until(()=>get('designDocument').text);
-  assert.match(get('movedCount').text,/1 个区块/);
+  const {get}=workspace(async()=>assert.fail(),{current:true,name:'纸卡.txt',sourceId:'paper',revision:1,bundle,blocks,
+    displayFields:{abstractHtml:bundle.designHtml},issues:[{title:'记录有冲突',details:['请核对 @P1。']}]});
+  await until(()=>get('abstractDocument').text);
+  assert.equal(get('audit').hidden,false);
   get('audit').querySelector('button').onclick();
   assert.equal(get('findBlock').value,'@P1');
   assert.equal(get('blockList').children.length,1);
-  assert.match(get('blockList').text,/实验步骤 → 实验设计/);
+  assert.match(get('blockList').text,/实验操作 → 摘要/);
   get('findBlock').input('');
   get('sectionFilter').value='moved';
   get('sectionFilter').onchange();
@@ -498,7 +535,7 @@ test('a numbered warning locates exactly one block and the move filter shows its
 test('read-only check uses its own URL, renders planned clears, and never triggers publish',async()=>{
   const {get,calls}=workspace(async(url,body)=>{
     assert.equal(url,'/api/preview-target');
-    assert.equal(body.keepTargetMetadata,true);
+    assert.ok(!body.keepTargetMetadata);
     assert.equal(body.reuseExistingImages,true);
     return Response.json({previewOnly:true,revision:3,report:{tabName:'虚构纸卡',add:['design'],changed:['results'],
       clear:['results'],metadata:[],preservedSections:['abstract'],imagesToUpload:1,attachmentsToUpload:0,attachmentsSkipped:0}});
@@ -506,30 +543,29 @@ test('read-only check uses its own URL, renders planned clears, and never trigge
   await until(()=>get('document').text);
   get('targetType').value='number';get('targetLabel').hidden=true;
   get('expNum').value='DEMO0001-001';
-  get('keepMetadata').checked=true;get('reuseImages').checked=true;
   await get('checkTarget').onclick();
-  assert.match(get('targetPreview').text,/实验设计/);
+  assert.match(get('targetPreview').text,/设计/);
   assert.match(get('targetPreview').text,/结果与讨论/);
-  assert.match(get('message').text,/清空/);
+  assert.match(get('targetPreview').text,/清空/);
   assert.equal(get('targetPreview').hidden,false);
   assert.equal(calls.some(c=>c.url==='/api/publish'),false);
   get('expNum').input('DEMO0001-002');
   assert.equal(get('targetPreview').hidden,true);
 });
 
-test('publish forwards snapshot revision and duplicate opt-in, and distinguishes receipt reports', async () => {
+test('publish forwards snapshot revision, skips duplicates by default and distinguishes receipt reports', async () => {
   const receipts = [
     [{saved:true,receiptConfirmed:true},'已确认'],
     [{saved:true,receiptConfirmed:false,receiptRecovered:true},'会话重连后已通过完整回读确认'],
     [{saved:null,receiptConfirmed:false},'服务端未返回标准回执，已通过完整回读确认内容一致'],
     [{saved:null,receiptConfirmed:false,receiptHttpStatus:500},'鹰谷返回 HTTP 500'],
-    [{saved:false,unchanged:true},'原页内容一致，已跳过保存。']
+    [{saved:false,unchanged:true},'未发送保存请求。']
   ];
   let publishes = 0;
   const metrics = {tables:0,images:0,mergedCells:0,thickBorders:0,thinBorders:0,fontSpans:0};
   const {get} = workspace(async (url,body) => {
     assert.equal(url,'/api/publish'); assert.equal(body.revision,14+publishes);
-    assert.equal(body.allowDuplicateAttachmentNames,publishes === 1);
+    assert.ok(!body.allowDuplicateAttachmentNames);
     const unchanged=receipts[publishes][0].unchanged===true;
     return Response.json({published:!unchanged,unchanged,revision:15+publishes,report:{...receipts[publishes++][0],
       modulesAdded:0,imagesUploaded:0,attachmentsSkipped:body.allowDuplicateAttachmentNames ? [] : ['纸卡.txt'],
@@ -541,38 +577,123 @@ test('publish forwards snapshot revision and duplicate opt-in, and distinguishes
   get('targetType').value = 'number';
   get('expNum').value = 'N999001-001';
   for (const [i,[,label]] of receipts.entries()) {
-    get('allowDuplicateAttachments').checked = i === 1;
+
     get('expNum').input('N999001-001');
     await get('publish').onclick();
     assert.ok(get('report').text.includes(label),get('message').textContent);
-    if(receipts[i][0].unchanged)assert.match(get('message').text,/未发送保存请求/);
-    assert.equal(get('report').text.includes('已跳过同名文件：纸卡.txt'),i !== 1);
+    if(receipts[i][0].unchanged)assert.match(get('reportTitle').text,/未重复保存/);
+    assert.ok(get('report').text.includes('已跳过同名文件 纸卡.txt'));
+    if(receipts[i][0].saved!==null) {
+      assert.match(get('reportLine').textContent,/N999001-001 · 1 项材料 · 跳过 1 个同名附件/);
+      assert.doesNotMatch(get('reportLine').textContent,/0 张|0 处|新增 1/);
+    }
   }
 });
 
-test('AI allowlist panel lazy-loads on expand, saves updates and refreshes datalist options', async () => {
-  const defaults = ['http://console.cfff.fudan.edu.cn/token/v1', 'https://console.cfff.fudan.edu.cn/token/v1'];
-  const custom = ['https://school.example.invalid/token/v1'];
-  const {get, calls} = workspace(async (url, body, options) => {
-    if (url === '/api/ai-allowlist') {
-      if (options.method === 'GET' || body.reset) return Response.json({allowedBaseUrls: defaults, custom: false});
-      assert.deepEqual(body, {text: custom[0], saveLocal: true});
-      return Response.json({allowedBaseUrls: custom, custom: true});
-    }
-    assert.fail('unexpected API call ' + url);
+test('only campus endpoints are presented and model selection stays unfiltered across refreshes',async()=>{
+  const ids=['deepseek-v4-flash','glm-5.3-flash','fictional-provider'];
+  const {get}=workspace(async(url,body)=>{
+    assert.equal(url,'/api/models');
+    assert.equal(body.ai.apiKey,'fictional-key');
+    return Response.json({models:ids});
   });
-  await until(() => calls.length >= 2);
-  assert.deepEqual(calls.map(c => c.url), ['/api/credentials/status', '/api/workbench']);
-  get('allowlistPanel').open = true;
-  await get('allowlistPanel').ontoggle();
-  assert.match(get('aiAllowlist').value, /console\.cfff\.fudan\.edu\.cn/);
-  assert.equal(get('aiAllowlist').disabled, false);
-  get('aiAllowlist').value = custom[0];
-  get('saveAllowlistLocal').checked = true;
-  await get('saveAllowlist').onclick();
-  assert.match(get('allowlistStatus').textContent, /自定义/);
-  assert.deepEqual(get('aiBaseList').children.map(option => option.value), ['http://127.0.0.1:8000/v1', custom[0]]);
-  await get('resetAllowlist').onclick();
-  assert.match(get('allowlistStatus').textContent, /默认白名单/);
-  assert.deepEqual(get('aiBaseList').children.map(option => option.value), ['http://127.0.0.1:8000/v1', ...defaults]);
+  assert.equal(get('aiModel').tag,'select');
+  assert.deepEqual(get('aiBase').children.map(el=>el.value),[
+    'http://console.cfff.fudan.edu.cn/token/v1','https://console.cfff.fudan.edu.cn/token/v1']);
+  await get('models').onclick();
+  assert.equal(get('aiModel').value,'');
+  assert.deepEqual(get('aiModel').children.map(el=>el.value),['',...ids]);
+  get('aiModel').value='glm-5.3-flash';
+  await get('models').onclick();
+  assert.equal(get('aiModel').value,'glm-5.3-flash');
+  assert.deepEqual(get('aiModel').children.map(el=>el.value),['',...ids]);
+  assert.doesNotMatch(page,/modelList|routingOnly|127\.0\.0\.1|localhost/);
+});
+
+test('a remembered key never returns to the field and stays bound to its exact campus address',async()=>{
+  const baseUrl='http://console.cfff.fudan.edu.cn/token/v1';
+  const {get,calls}=workspace(async(url,body)=>{
+    if(url==='/api/ai-key/clear')return Response.json({saved:false,available:true});
+    assert.equal(url,'/api/models');
+    assert.equal(body.ai.useSavedKey,true);
+    assert.ok(!('apiKey' in body.ai));
+    return Response.json({models:['glm-5.3-flash']});
+  },{current:false,keyStatus:{saved:true,baseUrl,model:'glm-5.3-flash'}});
+  await until(()=>!get('storedKey').hidden);
+  assert.equal(get('aiKey').value,'');
+  assert.equal(get('aiModel').value,'glm-5.3-flash');
+  await get('models').onclick();
+  get('aiBase').value=baseUrl.replace('http:','https:');
+  get('aiBase').onchange();
+  assert.equal(get('storedKey').hidden,true);
+  await get('models').onclick();
+  assert.equal(calls.filter(c=>c.url==='/api/models').length,1);
+  get('aiBase').value=baseUrl; get('aiBase').onchange();
+  await get('forgetKey').onclick();
+  assert.equal(get('storedKey').hidden,true);
+  assert.equal(get('aiKey').value,'');
+});
+
+test('the effort menu follows model capabilities and restores the selected value on a supported refresh',async()=>{
+  const models=['deepseek-v4-flash','glm-5.3-flash','fictional-other'];
+  const {get,calls}=workspace(async()=>Response.json({models}));
+  const change=model=>{get('aiModel').value=model;get('aiModel').onchange();};
+  const options=()=>get('aiEffort').children.map(x=>x.value);
+  await until(()=>get('aiEffort').value==='auto');
+  assert.deepEqual(options(),['auto','low','high','max']);
+  change(models[0]);
+  assert.deepEqual(options(),['auto','none','low','high','max']);
+  get('aiEffort').value='none';
+  change(models[1]);
+  assert.equal(get('aiEffort').value,'auto');
+  assert.deepEqual(options(),['auto','low','high','max']);
+  get('aiEffort').value='high';
+  await get('models').onclick();
+  assert.equal(calls.find(c=>c.url==='/api/models').body.ai.reasoningEffort,'high');
+  assert.equal(get('aiEffort').value,'high');
+  change(models[2]);
+  assert.deepEqual(options(),['auto']);
+  assert.equal(get('aiEffort').value,'auto');
+  assert.equal(get('aiEffort').disabled,true);
+  change(models[0]);
+  assert.equal(get('aiEffort').disabled,false);
+});
+
+test('skill, general guidance and bounded tool descriptions are accessible together; unsaved edits survive switching',async()=>{
+  const rules={rules:'通用说明',skill:'技能说明',tools:[{function:{name:'place_record',description:'只做预览',parameters:{type:'object'}}}]};
+  const {get}=workspace(async(url,body,options)=>{
+    assert.equal(url,'/api/agent-rules');
+    if(options.method==='GET')return Response.json(rules);
+    assert.deepEqual(body,{target:'skill',rules:'当前技能',saveLocal:false});
+    return Response.json({...rules,skill:body.rules,customSkill:true});
+  });
+  const select=view=>{get('ruleView').value=view;get('ruleView').onchange();};
+  get('rulesPanel').open=true;await get('rulesPanel').ontoggle();
+  get('agentRules').value='暂未应用的通用规则';
+  select('skill');
+  assert.equal(get('agentRules').hidden,true);
+  assert.equal(get('skillRules').value,'技能说明');
+  get('skillRules').value='当前技能';
+  await get('saveRules').onclick();
+  assert.match(get('rulesStatus').textContent,/自定义/);
+  select('tools');
+  assert.equal(get('ruleOptions').hidden,true);
+  assert.match(get('toolList').text,/place_record/);
+  assert.match(get('toolList').text,/生成分栏预览/);
+  assert.match(get('toolList').text,/只做预览/);
+  select('agent');
+  assert.equal(get('agentRules').value,'暂未应用的通用规则');
+  assert.equal(get('ruleOptions').hidden,false);
+});
+
+test('when a browser tab reloads, a paused batch restores its model and instructions without echoing its key',async()=>{
+  const preferences={model:'deepseek-v4-flash',reasoningEffort:'high',baseUrl:'https://console.cfff.fudan.edu.cn/token/v1',supplementalNotes:'保留标题'};
+  const {get}=workspace(async()=>assert.fail('unexpected call'),{current:true,bundle:paperBundle,blocks:paperBlocks,
+    name:'纸卡.pdf',resume:{completedBatches:1,totalBatches:3,preferences},attachments:[],history:[]});
+  await until(()=>!get('step2').hidden);
+  assert.equal(get('aiModel').value,preferences.model);
+  assert.equal(get('aiEffort').value,preferences.reasoningEffort);
+  assert.equal(get('aiBase').value,preferences.baseUrl);
+  assert.equal(get('supplementalNotes').value,preferences.supplementalNotes);
+  assert.equal(get('continueAi').textContent,'继续第 2 批');
 });

@@ -16,9 +16,9 @@ const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('"', '
 const reflection = 'fictional-wire-echo-829';
 export const dummyValue = 'layout=' + reflection;
 
-function tableContents(rows, alterHeader, trailingUploadHeader) {
+function tableContents(rows, alterHeader, trailingUploadHeader, labels) {
   const materialHeaders = fieldNames.map((name, i) => '<th><input name="field" value="'
-    + escape(alterHeader && i === 2 ? 'Incorrect mock heading' : name) + '"></th>').join('');
+    + escape(alterHeader && i === 2 ? 'Incorrect mock heading' : labels?.['field'+(i+1)] ?? name) + '"></th>').join('');
   const head = trailingUploadHeader
     ? materialHeaders + '<th data-name="upload_file"><input name="field" value="上传文件"/></th><th data-name="define_add"></th>'
     : '<th><input name="field" value="文件"></th><th>Warehouse</th>' + materialHeaders;
@@ -53,7 +53,7 @@ function moduleMarkup(component, state) {
   if (id === 13) {
     const rows = stored?.data?.field_value ?? [];
     inner = tableContents(state.tamper === 'row order' ? [...rows].reverse() : rows,
-      state.draft && state.tamper === 'material header', state.trailingUploadHeader);
+      state.draft && state.tamper === 'material header', state.trailingUploadHeader,stored?.data?.field_key);
   } else if (id === 7) {
     inner = state.filePresent && !(state.draft && state.tamper === 'attachment')
       ? '<div class="file_up_box" data-id="6581"><input name="file_name" value="Mock drawing.svg"><textarea>Mock caption.</textarea></div>'
@@ -73,7 +73,7 @@ function moduleMarkup(component, state) {
   return '<div class="modul_line" id="modul_line_' + relay + '"><section modul_part data-type="' + type + '">'
     + '<input class="modul_part_id" data-id="' + relay + '" value="' + componentValue
     + '" component_type="' + (component.componentType ?? (id === 13 ? '2' : '')) + '">'
-    + '<input class="title_input" value="' + escape(title) + '">' + inner + '</section></div>';
+    + '<input class="title_input" value="' + escape(stored?.info?.name ?? title) + '">' + inner + '</section></div>';
 }
 
 // All traffic passes through Request.formData(), including on hosts where listening is prohibited.
@@ -198,4 +198,42 @@ export function makeMock({
 export async function startMock(t, options) {
   const { state, handle } = makeMock(options);
   return { state, ...await transport(t, handle) };
+}
+
+// A complete in-memory route set for an import -> model -> save -> retry
+// integration test. No provider URL or login data is needed by this fixture.
+export function makeBackupMock(original,filename='paper-bridge.docx') {
+  const mock=makeMock({existing:true});
+  const uploaded=[];
+  let image;
+  const fetchImpl=async(url,init)=>{
+    const u=new URL(url),route=u.searchParams.get('r');
+    if(u.pathname===imagePath)return new Response(image,{headers:{'Content-Type':'image/png'}});
+    const request=new Request(url,init);
+    if(route==='upload/ue-editor-img-upload') {
+      const form=await request.clone().formData();
+      const pic=[...form.values()].find(v=>typeof v!=='string');
+      if(pic)image=Buffer.from(await pic.arrayBuffer());
+    }
+    if(route==='upload/create-log'){
+      const data=await request.formData();
+      const [key]=data.keys();
+      const entry=JSON.parse(data.get(key));
+      if(entry.name!==filename || entry.parent_id!=='274')return Response.json({status:0});
+      return Response.json({status:1,data:{[key]:{status:1,fileInfo:{id:9001+uploaded.length,file_name:filename},notUploaded:[0]}}});
+    }
+    if(route==='upload/upload-file'){
+      const data=await request.formData();
+      if(data.get('name')!==filename || !Buffer.from(await data.get('file').arrayBuffer()).equals(original))return Response.json({status:0});
+      uploaded.push(data.get('fileId'));
+      return Response.json({status:1});
+    }
+    const reply=await mock.handle(request);
+    if(route!=='experiment/view-exp'||!uploaded.length)return reply;
+    const json=await reply.json();
+    const html=uploaded.map(id=>'<div class="file_up_box" data-id="'+id+'"><input name="file_name" value="'+escape(filename)+'"></div>').join('');
+    json.data.contentHtml=json.data.contentHtml.replace(/(<input class="title_input" value="上传文件">)/,(_,el)=>el+html);
+    return Response.json(json);
+  };
+  return {...mock,uploaded,fetchImpl};
 }

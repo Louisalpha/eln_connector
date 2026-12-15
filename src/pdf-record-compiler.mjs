@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { inflateSync, deflateSync, crc32 } from 'node:zlib';
-import { materialColumnIndices, renderTable } from './table-renderer.mjs';
+import { inventoryNames, isInventoryTable, materialColumnIndices, renderTable } from './table-renderer.mjs';
 
 const maxBytes = 128 * 1024 * 1024;
 const maxObjects = 250000;
@@ -693,14 +693,19 @@ function layout(items) {
   return lines;
 }
 const esc = value => String(value).replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-import { bySection, lineRole, renderSections, sectionHeading } from './record-sections.mjs';
+import { bySection, lineRole, readingOrder, renderSections, sectionHeading } from './record-sections.mjs';
 const resultLine = /^(?:实验)?结果(?:与讨论|分析)?[:：]|观察到|可见|测得|(?:洗脱峰|出峰)(?:位于|出现|为|在|[:：]|\s*\d)|(?:纯度|收率)(?:为|约|[:：]|\s*\d)|(?:SDS-PAGE|Western|电泳|蛋白浓度).*(?:显示|可见|测得|为|[:：]|\d)/i;
 const plannedLine = /(?:拟|准备|计划|用于|以便|待|将要|预计|预期)(?:进一步)?(?:观察|测|检测|确认|记录|分析)|观察(?:有无|是否)|(?:能否|是否)(?:观察到|可见|检测到)/;
 function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {}) {
   const metadata = {title:path.parse(fileName).name,keywords:'',researcher:'',startDate:'',endDate:''};
-  const materialsRows = [], output = bySection(()=>[]);
+  const materialsRows = [], output = bySection(()=>[]), order=[];
   const rowsByName = new Map();
-  let section = 'procedure', last = section;
+  let section = 'procedure', last = section, materialTitle;
+  function emit(html) { output[last].push(html);order.push(last); }
+  function consumeInventoryTitle() {
+    if (materialTitle && output[last].at(-1)===materialTitle) { output[last].pop();order.pop(); }
+    materialTitle=null;
+  }
   const span = text => '<span style="font-family: Times New Roman, SimSun, serif;">' + esc(text) + '</span>';
   function material(row) {
     if (!row[0]) return;
@@ -724,22 +729,23 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
         section = role;
         headingLevel ||= 3;
       }
-      const inlineMaterial = /^(?:实验材料|材料与仪器|材料|试剂|materials?)\s*[:：]\s*(.+)/i.exec(line);
-      if (inlineMaterial) {
-        for (const value of inlineMaterial[1].split(/[、;；]/)) material([value.trim(),'','','','','']);
-      } else if (!role && section === 'materials' && !headingLevel) material([line.replace(/^[-*•]\s*/,'').trim(),'','','','','']);
+      const names=inventoryNames(line,section==='materials');
+      if (names) {
+        for (const value of names) material([value,'','','','','']);
+        consumeInventoryTitle();
+        return;
+      }
+      if (!role && section === 'materials' && !headingLevel && !/[。！？]/.test(line)) material([line.replace(/^[-*•]\s*/,'').trim(),'','','','','']);
       last = role || (section==='procedure' && resultLine.test(line) && !plannedLine.test(line) ? 'results' : section);
       if (last === 'materials') last = 'procedure';
       const tag = headingLevel ? 'h'+Math.min(6,Math.max(2,headingLevel)) : 'p';
-      output[last].push('<'+tag+'>'+span(line)+'</'+tag+'>');
+      emit('<'+tag+'>'+span(line)+'</'+tag+'>');
+      materialTitle=label?.role==='materials' && !label.inline ? output[last].at(-1) : null;
     },
     table(cells) {
       if (cells.length < 2) return;
       const width = Math.max(...cells.map(row=>row.length));
       const columns = Array.from({length:width},(_,i) => cells[0][i] ?? '');
-      const {html,warnings} = renderTable({columns,rows:cells.slice(1),defaultEmptyHeader:'Components',shortRowMode:'colspan',allowEmptyHeaders:true});
-      for (const warning of warnings) notes.add(warning);
-      output[last].push(html);
       const indices = materialColumnIndices(columns);
       if (indices.includes(0) && (section === 'materials' || indices.some(i => i > 0))) {
         for (const row of cells.slice(1)) {
@@ -747,16 +753,23 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
           indices.forEach((index,i) => { if (index >= 0 && row[i]) fields[index] = row[i]; });
           material(fields);
         }
+        if (isInventoryTable(indices,cells.slice(1),section==='materials')) {
+          consumeInventoryTitle();
+          return;
+        }
       }
+      const {html,warnings} = renderTable({columns,rows:cells.slice(1),defaultEmptyHeader:'Components',shortRowMode:'colspan',allowEmptyHeaders:true});
+      for (const warning of warnings) notes.add(warning);
+      emit(html);
     },
     figure(entry) {
       let mapped = imageUrlMap instanceof Map ? imageUrlMap.get(entry.mediaPath) : imageUrlMap?.[entry.mediaPath];
       if (typeof mapped !== 'string' || !/^(?:https?:\/\/|\/(?!\/)|media\/)/i.test(mapped)) mapped = '';
       const src = mapped || (localMediaReferences ? entry.mediaPath : 'data:'+entry.mimeType+';base64,'+entry.base64);
-      output[last].push('<p><img src="'+esc(src)+'" alt="'+esc(entry.fileName)+'" style="max-width:100%;height:auto" /></p>');
+      emit('<p><img src="'+esc(src)+'" alt="'+esc(entry.fileName)+'" style="max-width:100%;height:auto" /></p>');
     },
-    annotation(text) { output[last].push('<p>'+span(text)+'</p>'); },
-    finish() { return {metadata,materialsRows,...renderSections(output),media,auditNotes:[...notes]}; },
+    annotation(text) { emit('<p>'+span(text)+'</p>'); },
+    finish() { return {metadata,materialsRows,...renderSections(output),...readingOrder(order),media,auditNotes:[...notes]}; },
   };
 }
 
@@ -814,12 +827,13 @@ export function compilePdfBuffer(bytes, {fileName='record.pdf',imageUrlMap={},lo
   return rec.finish();
 }
 
-export function compileTextBuffer(text, {fileName='实验记录.txt'} = {}) {
+export function compileTextBuffer(text, {fileName='实验记录.txt', titlePlaceholder=false} = {}) {
   if (typeof text !== 'string') text = new TextDecoder('utf-8',{fatal:true}).decode(text);
   text = text.replace(/^\uFEFF/,'');
   if (!text.trim()) throw new Error('文本记录为空。');
   if (text.length > 16*1024*1024) throw new Error('文本记录过大。');
   const rec = record(fileName,[],new Set());
+  let titled=false;
   const lines = text.split(/\r\n?|\n/);
   const cells = line => line.trim().replace(/^\||\|$/g,'').split('|').map(s=>s.trim());
   for (let index=0;index<lines.length;index++) {
@@ -834,12 +848,23 @@ export function compileTextBuffer(text, {fileName='实验记录.txt'} = {}) {
       continue;
     }
     const heading = /^(#{1,6})\s+(.+)/.exec(line);
-    if (heading?.[1] === '#' && rec.metadata.title === path.parse(fileName).name) rec.metadata.title = heading[2];
+    if (heading?.[1] === '#' && !sectionHeading(heading[2]) && rec.metadata.title === path.parse(fileName).name &&
+        !lines.slice(0,index).some(s=>s.trim()) && lines.slice(index+1).some(s=>s.trim())) {
+      rec.metadata.title = heading[2];
+      titled=true;
+      continue;
+    }
     const meta = /^(标题|关键词|title|keywords)\s*[:：]\s*(.+)/i.exec(line);
-    if (meta) rec.metadata[/标题|title/i.test(meta[1]) ? 'title' : 'keywords'] = meta[2];
+    if (meta) {
+      const key=/标题|title/i.test(meta[1]) ? 'title' : 'keywords';
+      rec.metadata[key]=meta[2];
+      if (key==='title') titled=true;
+    }
     else rec.line(heading?.[2] ?? line,heading ? heading[1].length+1 : 0);
   }
-  return rec.finish();
+  const result=rec.finish();
+  if (!titled && titlePlaceholder) result.titlePlaceholder=result.metadata.title;
+  return result;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

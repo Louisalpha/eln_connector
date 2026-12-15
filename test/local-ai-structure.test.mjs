@@ -155,7 +155,7 @@ test('structure rejects a body lost from either section or a later batch, includ
   let emptyFrom=1;
   const {ai}=await fixture(t,input=>input.batch<emptyFrom ? structuredAnswer :
     {title:'虚构新标题',materials:[],procedureBlocks:['  '],results:[{kind:'figure',mediaPath:'media/fold.png'}]});
-  const expected={name:'AiError',message:'本地 AI 未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。'};
+  const expected={name:'AiError',message:'模型未返回有效的步骤或结果正文，已自动保留原稿，请重试或改用对话微调。'};
   for (const source of [bundle,{...bundle,procedureHtml:'',resultsHtml:'<p>观察纸面</p>'},
     {...bundle,procedureHtml:'',resultsHtml:'',materialsRows:[['纸样','','','','','']]}]) {
     const before=structuredClone(source);
@@ -207,4 +207,19 @@ test('editing a selected paragraph keeps an untouched three-line table hyperlink
   assert.equal(result.appliedCount,1);
   assert.ok(result.bundle.procedureHtml.endsWith(table));
   assert.match(result.bundle.procedureHtml,/纸样按行排列/);
+});
+
+test('the abstract scope covers the original purpose and design but rejects unrelated procedure changes',async t=>{
+  const source={...bundle,purposeHtml:'<p>目的段</p>',designHtml:'<p>设计段</p>'};
+  const {ai}=await fixture(t,()=>({reply:'已更新摘要。',patches:[
+    {op:'replace_block',id:'O1',block:{kind:'paragraph',text:'新目的'}},
+    {op:'replace_block',id:'D1',block:{kind:'paragraph',text:'新设计'}},
+    {op:'replace_block',id:'P1',block:{kind:'paragraph',text:'未经请求的修改'}},
+  ]}));
+  const result=await ai.chatRevise(source,{scope:'overview',message:'请修改摘要里的目的和设计。'});
+  assert.match(result.bundle.purposeHtml,/新目的/);
+  assert.match(result.bundle.designHtml,/新设计/);
+  assert.equal(result.appliedCount,2);
+  assert.match(result.bundle.procedureHtml,/取 2\.50/);
+  assert.doesNotMatch(result.bundle.procedureHtml,/未经请求/);
 });

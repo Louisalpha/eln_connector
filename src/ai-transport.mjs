@@ -10,12 +10,51 @@ export function parseJson(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
+// The two campus deployments accept different controls. Do not guess a field
+// for another model, or send an override when following the server default.
+export const reasoningChoices = Object.freeze(['auto','none','low','high','max']);
+export function reasoningOptions(model, effort) {
+  if (effort==='auto' || !reasoningChoices.includes(effort)) return {};
+  if (model==='deepseek-v4-flash') {
+    return {chat_template_kwargs:effort==='none' ? {thinking:false} : {thinking:true,reasoning_effort:effort}};
+  }
+  if (model==='glm-5.3-flash' && effort!=='none') return {reasoning_effort:effort};
+  return {};
+}
+
+// Tie an explicit setting to a review task even if a gateway ignores the
+// corresponding template parameter.
+export function withReasoning(payload, effort) {
+  const options=reasoningOptions(payload.model,effort);
+  if (!Object.keys(options).length) return {...payload};
+  const focus={
+    none:'直接返回要求的结果。',
+    low:'简要判断主要语义，核对必填字段后返回结果。',
+    high:'结合上下文复核时态、否定和指代，检查遗漏或重复后返回结果。',
+    max:'仔细检查上下文、时态、否定和容易混淆的解释，再独立复核每个原文编号及资料依据，最后只返回要求的结果。',
+  }[effort];
+  return {...payload,...options,messages:payload.messages.map((m,i)=>i===0 && m.role==='system'
+    ? {...m,content:m.content+'\n'+focus}:m)};
+}
+
 // Provider errors may quote the document, credentials or model name. Only a
 // fixed diagnostic is allowed to leave this function.
+export const maxAutoWaitMs = 60000;
 function retryDelay(value) {
   if (typeof value !== 'string' || !value.trim()) return;
   const ms = /^\d+(?:\.\d+)?$/.test(value.trim()) ? Math.ceil(Number(value) * 1000) : Date.parse(value) - Date.now();
   if (Number.isFinite(ms)) return Math.max(0,ms);
+}
+function retryHint(error,details) {
+  for (const item of [error,details]) {
+    for (const [key,multiplier] of [['retry_after_ms',1],['retry_after',1000]]) {
+      const value=item?.[key];
+      if ((typeof value==='number' || typeof value==='string') && /^\d+(?:\.\d+)?$/.test(String(value))) {
+        const ms=Math.ceil(Number(value)*multiplier);
+        if (Number.isSafeInteger(ms)) return ms;
+      }
+    }
+  }
 }
 
 export function providerError(status, raw, retryAfter) {
@@ -29,8 +68,8 @@ export function providerError(status, raw, retryAfter) {
     return new AiError(prefix+'服务报告可用额度不足，已停止重试。请核对剩余额度和重置时间，恢复后再继续。','QUOTA');
   }
   if (status === 429 || status === 400 && /rate_limit_exceeded|too many requests|请求过于频繁|每分钟.{0,16}(?:超|上限)/i.test(info)) {
-    const waitMs = retryDelay(retryAfter);
-    const hint = waitMs>30000 ? '服务建议至少等待 '+Math.ceil(waitMs/1000)+' 秒后再继续。' : '请稍后重试。';
+    const waitMs = retryDelay(retryAfter) ?? retryHint(error,details);
+    const hint = waitMs>maxAutoWaitMs ? '服务建议至少等待 '+Math.ceil(waitMs/1000)+' 秒后再继续。' : '请稍后重试。';
     const err = new AiError(prefix + '请求受到限流。'+hint+'若持续出现，请检查服务额度。','RATE_LIMIT');
     if (waitMs!==undefined) err.waitMs = waitMs;
     return err;
@@ -46,7 +85,9 @@ export function providerError(status, raw, retryAfter) {
   if ([400,413,422].includes(status)) {
     if (status === 413 || /context_length_exceeded|maximum context length|context window|context length.{0,40}(exceed|limit)|max(?:imum)?[_ ](?:model|input)[_ ](?:length|len|tokens)|too many (?:input )?tokens|(?:prompt|input).{0,50}(?:too long|longer than|exceed)|上下文.{0,12}(?:超|长)|输入.{0,16}(?:过长|超出|超过)|超出.{0,20}(?:上下文|最大长度)/i.test(info))
       return new AiError(prefix + '输入超出服务长度限制，可缩短单个长段、表格或整理规范。','CONTEXT_LIMIT');
-    if (/unsupported|not supported|does not support|only.{0,20}supported|unknown parameter|unrecognized|extra inputs are not permitted|not allowed|not permitted|不支持/i.test(info)) {
+    if (/unsupported|not supported|does not support|only.{0,20}supported|unknown parameter|unrecognized|extra inputs are not permitted|not allowed|not permitted|不支持|invalid (?:value|parameter)|must be one of|input should be/i.test(info)) {
+      if (/\b(?:reasoning_effort|chat_template_kwargs|enable_thinking|thinking)\b/i.test(info)) return new AiError(prefix+'当前接口不接受这一思考设置。','EFFORT');
+      if (/\b(?:tools?|tool_choice|tool_calls?|function calling)\b/i.test(info)) return new AiError(prefix+'当前接口不支持工具调用。','TOOLS');
       if (/\btemperature\b/i.test(info)) return new AiError(prefix + '模型不接受指定的 temperature 参数。','TEMPERATURE');
       if (/\bstream(?:ing)?\b/i.test(info)) return new AiError(prefix + '模型不接受流式响应参数。','STREAM');
     }
@@ -123,7 +164,7 @@ export async function readResponse(url, pinned, apiKey, payload, signal, refresh
       if (reason==='length' || reason==='max_tokens') throw new AiError('模型输出达到长度上限，本批内容不完整。','OUTPUT_LIMIT');
       if (reason==='content_filter') throw new AiError('服务的内容审核拒绝了本批请求。','FILTERED');
       if (reason==='error') throw inferenceError(parsed.choices[0]);
-      if (reason==='stop') finished=true;
+      if (reason==='stop' || reason==='tool_calls') finished=true;
     }
     const incomplete = () => new AiError('模型回复中途断开，本批未应用，可从当前批继续。','INCOMPLETE_STREAM');
     async function line(value) {

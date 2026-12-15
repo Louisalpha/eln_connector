@@ -6,10 +6,12 @@ import { EventEmitter, once } from 'node:events';
 import { mkdtemp, mkdir, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { openWorkbench, startGuiServer } from '../src/local-gui-server.mjs';
+import { openWorkbench, reviewIssues, startGuiServer } from '../src/local-gui-server.mjs';
 import { blocksToBundle, bundleToBlocks } from '../src/record-blocks.mjs';
 import { AuthError } from '../src/ineln-auth.mjs';
-import { makeMock, expId } from './fixtures/ineln-mock.mjs';
+import { dummyValue, makeBackupMock, makeMock, expId } from './fixtures/ineln-mock.mjs';
+import { publishDocxHeadless } from '../src/ineln-headless-publisher.mjs';
+import { createLocalAiAssistant } from '../src/local-ai-assistant.mjs';
 import { syntheticAnnotatedPdf } from './fixtures/make-pdf.mjs';
 import { paperBridgeDocx } from './fixtures/make-docx.mjs';
 
@@ -136,7 +138,9 @@ test('stream interruption exposes only checkpoint progress and can resume matchi
   };
   const text=Array.from({length:90},(_,i)=>'纸桥标记 '+i+' 号。').join('\n');
   const initial=await ok('import-text',{text});
-  const interrupted=await run({revision:initial.revision});
+  const interrupted=await run({revision:initial.revision,progressOnly:true});
+  assert.ok(interrupted.slice(0,-1).some(e=>e.type==='batch_done'));
+  assert.doesNotMatch(JSON.stringify(interrupted.slice(0,-1)),/纸桥|bundle|resume|auditNotes|explanation|warnings/);
   assert.equal(interrupted.at(-1).type,'error');
   assert.match(interrupted.at(-1).message,/HTTP 400/);
   assert.doesNotMatch(JSON.stringify(interrupted),/private provider|fictional-private-token/);
@@ -145,13 +149,17 @@ test('stream interruption exposes only checkpoint progress and can resume matchi
   assert.equal(state.blocks.designBlocks.length+state.blocks.procedureBlocks.length,90);
   assert.equal(state.checkpoint,undefined);
   const retry={mode:'structure',revision:state.revision,retry:true,resume:true};
-  for (const change of [{ai:{...ai,model:'different'}},{edits:edit},{supplementalNotes:'新要求'},{mode:'polish'},{routingOnly:true}]) {
+  for (const change of [{ai:{...ai,model:'different'}},{ai:{...ai,reasoningEffort:'high'}},{edits:edit},{supplementalNotes:'新要求'},{mode:'polish'},{routingOnly:true}]) {
     assert.equal((await api('organize-stream',{ai,...retry,...change})).status,409);
   }
   assert.deepEqual(batches,[1,2]);
-  const done=(await run(retry)).at(-1);
+  const done=(await run({...retry,progressOnly:true})).at(-1);
   assert.equal(done.type,'done');
   assert.equal(done.resume,null);
+  assert.deepEqual(done.history,[]);
+  assert.equal(done.explanation,undefined);
+  assert.equal(done.warnings,undefined);
+  assert.match(done.displayFields.abstractHtml,/纸桥/);
   assert.equal(done.blocks.designBlocks.length,90);
   assert.equal(done.blocks.procedureBlocks.length,0);
   assert.deepEqual(batches,[1,2,2]);
@@ -238,7 +246,8 @@ test('workbench serves local assets and binds Host, Origin and token on each API
   assert.equal(index.status,200);
   assert.match(index.headers.get('content-security-policy'), /default-src 'none'/);
   const html = await index.text();
-  assert.match(html,/立即登录并上传/);
+  assert.match(html,/保存草稿/);
+  assert.doesNotMatch(html,/只调整分栏|127\.0\.0\.1|localhost|AI 仅逐句润色|日志计数/);
   assert.doesNotMatch(html,/(?:href|src)="https?:|\s(onclick|onsubmit)=/i);
   assert.equal((await fetch(origin + '/')).status,403);
   for (const asset of ['/app.js','/style.css']) assert.equal((await fetch(origin + asset)).status,200);
@@ -566,7 +575,7 @@ test('text import, reference, structure, local moves, scoped chat and undo share
       },
       async chatRevise(bundle,{message,scope,targetBlockIds,history}) {
         if (message === '为什么这样分？') {
-          assert.match(history[0].content,/按操作和观测区分。\n待补纸片来源/);
+          assert.deepEqual(history,[]);
           return {bundle,reply:'这里记载观察。',appliedCount:0,warnings:[]};
         }
         assert.equal(scope,'results');
@@ -877,4 +886,194 @@ test('AI allowlist enforces token auth, persists per-user JSON, recovers from br
   const logs = await (await fetch(d.origin + '/api/logs?scope=all', {headers: d.headers})).json();
   assert.match(logs.content, /\/api\/ai-allowlist/);
   assert.doesNotMatch(logs.content, /console\.cfff\.fudan\.edu\.cn/);
+});
+
+test('campus key is opt-in, survives a restart without disclosure and stays separate from ELN',async t=>{
+  const aiKeyStore=fakeStore(),secret='demo-only-campus-k-p37';
+  const endpoint='http://console.cfff.fudan.edu.cn/token/v1';
+  const other=endpoint.replace('http:','https:');
+  const model='glm-5.3-flash';
+  const received=[];
+  const options={aiKeyStore,aiFactory:config=>{
+    received.push({secretMatches:config.apiKey===secret,url:config.baseUrl,model:config.model});
+    return {listModels:async()=>[model]};
+  }};
+  const a=await gui(t,options);
+  assert.deepEqual(await a.ok('ai-key/status'),{saved:false,available:true});
+  const manual={baseUrl:endpoint,apiKey:secret,model,campusOnly:true};
+  assert.deepEqual(await a.ok('models',{ai:manual}),{models:[model]});
+  assert.equal(await aiKeyStore.has(),false);
+  await a.ok('credentials/save',credentials);
+  const saved=await a.ok('ai-key/save',{...manual,baseUrl:endpoint+'/'});
+  assert.deepEqual(saved,{saved:true,available:true,baseUrl:endpoint,model});
+  assert.equal(await a.store.has(),true);
+  await a.ok('credentials/clear');
+  const b=await gui(t,options);
+  assert.deepEqual(await b.ok('ai-key/status'),saved);
+  const remembered={baseUrl:endpoint,model,campusOnly:true,useSavedKey:true};
+  assert.deepEqual(await b.ok('models',{ai:remembered}),{models:[model]});
+  assert.deepEqual(received,[0,1].map(()=>({secretMatches:true,url:endpoint,model})));
+  for(const bad of [other,endpoint+'/else','http://127.0.0.1:8000/v1',endpoint+'?source=other','https://outside.invalid/v1']) {
+    assert.equal((await b.api('models',{ai:{...remembered,baseUrl:bad}})).status,400);
+    if(bad!==other) {
+      assert.equal((await b.api('models',{ai:{...manual,baseUrl:bad}})).status,400);
+      assert.equal((await b.api('ai-key/save',{...manual,baseUrl:bad})).status,400);
+    }
+  }
+  assert.equal((await b.api('models',{ai:{...remembered,apiKey:'another'}})).status,400);
+  assert.equal((await b.api('ai-key/save',{...manual,apiKey:'  '})).status,400);
+  assert.equal(received.length,2);
+  assert.equal((await b.ok('ai-key/save',{...manual,model:'echo-'+secret})).model,'');
+  assert.equal((await b.ok('ai-key/status')).model,'');
+  await b.ok('credentials/save',credentials);
+  assert.deepEqual(await b.ok('ai-key/clear'),{saved:false,available:true});
+  assert.equal(await b.store.has(),true);
+  assert.equal((await b.api('models',{ai:remembered})).status,400);
+  for(const {origin,headers} of [a,b]) for (const route of ['workbench','logs?scope=all','logs?scope=warn']) {
+    const text=await (await fetch(origin+'/api/'+route,{headers})).text();
+    assert.ok(!text.includes(secret) && !text.includes(credentials.password));
+  }
+});
+
+test('a missing or broken key store never writes a cleartext replacement or reflects its exception',async t=>{
+  const secret='fictional-error-private',baseUrl='https://console.cfff.fudan.edu.cn/token/v1';
+  const a=await gui(t);
+  assert.deepEqual(await a.ok('ai-key/status'),{saved:false,available:false});
+  assert.equal((await a.api('ai-key/save',{baseUrl,apiKey:secret})).status,400);
+  const fail=async()=>{throw Error(secret);};
+  const b=await gui(t,{aiKeyStore:{has:async()=>true,load:fail,save:fail,clear:fail}});
+  for (const route of ['ai-key/save','ai-key/status','ai-key/clear','models']) {
+    const res=await b.api(route,{apiKey:secret,baseUrl,ai:{baseUrl,useSavedKey:true}});
+    assert.equal(res.status,400);
+    assert.ok(!(await res.text()).includes(secret));
+  }
+  assert.ok(!(await (await fetch(b.origin+'/api/logs',{headers:b.headers})).text()).includes(secret));
+});
+
+test('new record clears the prior text, template and attachments and never resets a newer tab',async t=>{
+  const {ok,api,origin,headers}=await gui(t);
+  const state=async()=> (await fetch(origin+'/api/workbench',{headers})).json();
+  const previous=await ok('import-text',{text:'# 一号纸卡\n实验操作\n折叠纸卡。\n结果与讨论\n末端齐平。'});
+  await ok('template',Buffer.from('# 纸桥\n## 操作\n对折。'),'paper.md');
+  await ok('attachment',Buffer.from('virtual note'),'note.txt');
+  assert.equal((await state()).attachments.length,1);
+  assert.equal((await api('workbench/reset',{revision:previous.revision,sourceId:'other-source'})).status,409);
+  assert.equal((await state()).sourceId,previous.sourceId);
+  const empty=await ok('workbench/reset',{revision:previous.revision,sourceId:previous.sourceId});
+  assert.equal(empty.current,false);
+  assert.equal(empty.template,null);
+  assert.equal((await state()).current,false);
+  const next=await ok('import-text',{text:'第二份纸桥记录。'});
+  assert.ok(next.revision>previous.revision);
+  assert.deepEqual(next.attachments,[]);
+  assert.ok(!JSON.stringify(next).includes('一号纸卡'));
+  assert.equal((await api('publish',{...edit,revision:previous.revision})).status,409);
+});
+
+test('review groups only actionable discrepancies and drops routine notes and duplicate details',()=>{
+  const routine=['研究者待补','建议补充标题','已保留原稿','原有数字出现次数增加：2','建议检查组别','已按关键词将疑似实验结果归入结果区，请核对'];
+  assert.deepEqual(reviewIssues({auditNotes:routine}),[]);
+  const conflict='冲突：@P3 与 @R4 对同一张纸的颜色记录不同。';
+  const groups=reviewIssues({auditNotes:[...routine,conflict,conflict,'图片无法读取','字形缺少','缺少 ToUnicode',
+    '原记录数值减少或遗漏：5，范围待查','出现原记录未记载或重复的数值：18，原稿未找到这些数值。']});
+  assert.deepEqual(groups.map(i=>i.title),['原稿中有不一致的记录','有图片未能导入','部分文字可能未识别','数字与原稿有差异']);
+  assert.deepEqual(groups.map(i=>i.details.length),[1,1,1,2]);
+});
+
+test('one native overview presents a single copy and moves smoothly across old heading boundaries',async t=>{
+  const {ok,api}=await gui(t);
+  const preview=await ok('import-text',{text:'# 纸卡\n## 摘要\n已有概述。\n## 一、实验目的\n为什么做。\n## Experimental Design\n如何比较。\n## 操作步骤\n执行了折叠。\n## 结果与讨论\n观察到折痕。'});
+  const initial=preview.displayFields.abstractHtml;
+  assert.match(initial,/已有概述[\s\S]*为什么做[\s\S]*如何比较/);
+  assert.doesNotMatch(initial,/实验目的|Experimental Design/);
+  assert.equal(initial.split('为什么做').length,2);
+  assert.equal(preview.displayLabels.O1,'');
+  const moved=await ok('blocks/move',{revision:preview.revision,section:'abstract',nativeView:true,blockId:'O2',direction:'up'});
+  assert.match(moved.displayFields.abstractHtml,/为什么做[\s\S]*已有概述[\s\S]*如何比较/);
+  assert.equal(moved.bundle.procedureHtml,preview.bundle.procedureHtml);
+  assert.equal((await api('blocks/move',{revision:moved.revision,section:'abstract',nativeView:true,blockId:'O2',direction:'up'})).status,400);
+  const undo=await ok('bundle/undo',{revision:moved.revision});
+  assert.equal(undo.displayFields.abstractHtml,initial);
+});
+
+test('campus requests use guarded effort and the two editable rules, without accepting client tool overrides',async t=>{
+  const calls=[];
+  const {origin,api,ok,headers}=await gui(t,{aiFactory:config=>({
+    async structureDetailed(bundle,options){calls.push({config,options});return {bundle};},
+  })});
+  const state=await (await fetch(origin+'/api/agent-rules',{headers})).json();
+  assert.ok(state.skill.startsWith('---'));
+  assert.deepEqual(state.tools.map(t=>t.function.name),['place_record','inspect_table','check_layout']);
+  assert.equal((await api('agent-rules',{target:'tools',rules:'不要接受'})).status,400);
+  const replacement=await ok('agent-rules',{target:'skill',rules:'只使用纸样原始记录。'});
+  assert.equal(replacement.rules,state.rules);
+  assert.equal(replacement.customSkill,true);
+  const preview=await ok('import-text',{text:'# 纸张\n测试折痕。'});
+  const ai={enabled:true,campusOnly:true,baseUrl:'http://console.cfff.fudan.edu.cn/token/v1',
+    model:'glm-5.3-flash',apiKey:'fictional-sample-key',reasoningEffort:'high',workflow:'arbitrary',tools:['save']};
+  const run=config=>api('organize-stream',{revision:preview.revision,mode:'structure',ai:config,progressOnly:true});
+  for(const choice of ['none','giant',2,{}])assert.equal((await run({...ai,reasoningEffort:choice})).status,400);
+  const events=[];
+  for await(const event of ndjson(await run(ai))) events.push(event);
+  assert.equal(events.at(-1).type,'done');
+  assert.equal(calls.length,1);
+  const {config,options}=calls[0];
+  assert.equal(config.reasoningEffort,'high');
+  assert.ok(['hybrid','adaptive'].includes(config.workflow));
+  assert.equal(config.tools,undefined);
+  assert.equal(options.agentRules,state.rules);
+  assert.equal(options.skillRules,replacement.skill);
+  assert.doesNotMatch(JSON.stringify(events),/fictional-sample-key|只使用纸样原始记录/);
+  assert.deepEqual(await ok('agent-rules',{target:'skill',reset:true}),state);
+});
+
+test('full desktop backup with a tool response preserves original DOCX, figure and native editors; repeat skips the write',async t=>{
+  const file=paperBridgeDocx(),mock=makeBackupMock(file);
+  const model=http.createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const chunk of req)chunks.push(chunk);
+    const payload=JSON.parse(Buffer.concat(chunks));
+    const input=JSON.parse(payload.messages.at(-1).content);
+    assert.ok(payload.tools.some(tool=>tool.function.name==='place_record'));
+    assert.deepEqual(payload.chat_template_kwargs,{thinking:true,reasoning_effort:'high'});
+    assert.equal(input.blocks.length,16);
+    assert.doesNotMatch(JSON.stringify(input),/mediaPath|base64|paper-bridge\.docx/);
+    const placement={abstract:[1,2,3,4,5,6,7,8],procedure:[9,10],results:[11,12,13,14,15,16]};
+    res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[
+      {index:0,function:{name:'place_record',arguments:JSON.stringify(placement)}}]}}]}));
+  });
+  model.listen(0,'127.0.0.1');await once(model,'listening');
+  t.after(()=>new Promise(resolve=>model.close(resolve)));
+  const {ok,api}=await gui(t,{
+    sessionFactory:()=>({login:async()=>({authenticated:true})}),
+    aiFactory:config=>createLocalAiAssistant({...config,baseUrl:'http://127.0.0.1:'+model.address().port}),
+    publish:opts=>publishDocxHeadless({bundle:opts.bundle,expId,title:opts.title,keywords:opts.keywords,
+      baseUrl:'https://paper.invalid',cookieHeader:dummyValue,fetchImpl:mock.fetchImpl,attachSource:opts.attachSource,
+      originalSourcePath:opts.originalSourcePath,reuseExistingImages:opts.reuseExistingImages,
+      verify:true,previewOnly:opts.previewOnly,skipUnchanged:opts.skipUnchanged}),
+  });
+  const source=await ok('import',file,'paper-bridge.docx');
+  const ai={enabled:true,campusOnly:true,baseUrl:'http://console.cfff.fudan.edu.cn/token/v1',
+    model:'deepseek-v4-flash',reasoningEffort:'high',apiKey:'mock-paper-bridge-key'};
+  const flow=[];
+  for await (const event of ndjson(await api('organize-stream',{ai,mode:'structure',revision:source.revision,progressOnly:true})))flow.push(event);
+  const last=flow.at(-1);
+  assert.equal(last.type,'done');
+  assert.ok(flow.some(event=>event.type==='record_tool'));
+  assert.deepEqual(last.issues,[]);
+  assert.doesNotMatch(JSON.stringify(flow.slice(0,-1)),/折叠|纸桥|bundle|resume|mock-paper-bridge-key/);
+  const request={title:last.bundle.metadata.title,keywords:last.bundle.metadata.keywords,rows:last.bundle.materialsRows,
+    revision:last.revision,target:{type:'number',value:'DEMO0001-001'},credentials,
+    reuseExistingImages:true,attachSource:true,attachmentIds:[]};
+  const plan=await ok('preview-target',request);
+  assert.ok(plan.previewOnly);
+  assert.equal(mock.uploaded.length,0);
+  const write=await ok('publish',request);
+  assert.ok(write.report.receiptConfirmed && write.report.verified);
+  assert.equal(write.report.readback.editors.abstract.images,1);
+  assert.equal(write.report.readback.editors.abstract.tables,1);
+  assert.deepEqual(mock.state.draft.module_data.map(m=>m.info.name),['摘要','材料与仪器','实验操作','结果与讨论','上传文件']);
+  assert.ok((await ok('publish',request)).unchanged);
+  assert.equal(mock.uploaded.length,1);
+  assert.equal(mock.state.calls.filter(c=>c.route==='experiment/save-experiment').length,1);
 });

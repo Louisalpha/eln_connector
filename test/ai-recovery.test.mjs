@@ -49,6 +49,36 @@ test('distinguishes quota, retryable limits, context and permission errors witho
   const future=new Date(Date.now()+90000).toUTCString();
   assert.ok(providerError(429,'',future).waitMs>=88000);
   assert.equal(providerError(429,'','1.5').waitMs,1500);
+  assert.equal(providerError(429,'{"error":{"retry_after":2.5}}').waitMs,2500);
+  assert.equal(providerError(429,'{"retry_after_ms":"35000","error":"wait"}').waitMs,35000);
+  assert.equal(providerError(429,'{"retry_after":8}','2').waitMs,2000);
+  assert.equal(providerError(429,'{"error":{"retry_after":"ignored"}}').waitMs,undefined);
+});
+
+test('unhinted limits wait across a minute and never reset the completed portion',async t=>{
+  const waits=[],events=[];
+  const {ai,calls}=await fixture(t,(res,input,n)=>{
+    if (n===2 || n===3) return res.writeHead(429).end('{}');
+    json(res,route(input));
+  },{retrySleep:async ms=>{waits.push(ms);}});
+  const record={...source,procedureHtml:'<p>Paper.</p>'.repeat(60)};
+  await ai.structureDetailed(record,{onProgress:e=>events.push(e)});
+  assert.deepEqual(waits,[15000,45000]);
+  assert.deepEqual(calls.map(({input})=>input.batch),[1,2,2,2]);
+  assert.deepEqual(events.filter(e=>e.type==='batch_done').map(e=>e.batch),[1,2]);
+});
+
+test('honor a retry hint on the wire, then stop on a long cooldown without more requests',async t=>{
+  const waits=[];
+  const {ai,calls}=await fixture(t,(res,_input,n)=>{
+    if (n===1) return res.writeHead(429,{'Retry-After':'40'}).end('{}');
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    res.end('data: {"error":{"code":429,"retry_after":75,"message":"PRIVATE"}}\n\n');
+  },{retrySleep:async ms=>{waits.push(ms);}});
+  await assert.rejects(ai.structureDetailed(source),e=>e.code==='RATE_LIMIT'&&e.inferenceError&&e.waitMs===75000&&
+    /75 秒/.test(e.message)&&!e.message.includes('PRIVATE'));
+  assert.deepEqual(waits,[40000]);
+  assert.equal(calls.length,2);
 });
 
 test('an HTTP 200 stream reporting an inner 429 drops the unfinished answer before retry',async t=>{

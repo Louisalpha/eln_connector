@@ -48,34 +48,47 @@ test('seven bilingual headings, inline labels and design intent remain distinct 
   assert.equal(new Set(allBlocks(final).map(b=>b.id)).size,allBlocks(doc).length+1);
 });
 
-test('seven editors save in reading order, retain attachments and reuse mounted text modules on a second edit',async()=>{
-  const mock=makeMock({existing:true});
-  const bundle=compile();
+test('seven document roles produce one native abstract, operations and results with no text editor',async()=>{
+  const mock=makeMock({existing:true}),bundle=compile();
   const saved=await save(mock,bundle);
-  assert.equal(saved.verified,true);
-  assert.equal(saved.receiptConfirmed,true);
-  assert.deepEqual(saved.sections,sections);
-  assert.equal(saved.modulesAdded,5);
+  assert.ok(saved.verified && saved.receiptConfirmed);
+  assert.deepEqual(saved.sections,['abstract','procedure','results']);
+  assert.equal(saved.modulesAdded,1);
   assert.equal(saved.readback.images,1);
-  assert.equal(saved.readback.editors.design.tables,1);
+  assert.equal(saved.readback.editors.abstract.tables,1);
   assert.equal(saved.readback.attachments,1);
-  assert.deepEqual(mock.state.draft.module_data.map(m=>m.info.component_id),[12,11,11,13,2,3,11,11,7]);
-  const design=mock.state.draft.module_data[2];
-  assert.equal(design.info.name,'Experimental Design');
-  assert.match(design.data.html,/平铺组/);
-  assert.match(design.data.html,/diagram-41/);
-  const next=await save(mock,{...bundle,conclusionHtml:'<p>新的纸桥小结</p>'});
-  assert.equal(next.modulesAdded,0);
-  assert.equal(mock.state.draft.module_data[2].info.real_id,design.info.real_id);
-  assert.equal(mock.state.draft.module_data[6].data.html,'<p>新的纸桥小结</p>');
-  const classicEdit=await save(mock,classic);
-  assert.equal(classicEdit.verified,true);
-  assert.deepEqual(classicEdit.preservedSections,['abstract','purpose','design','conclusion','references']);
-  assert.equal(mock.state.draft.module_data[2].data.html,design.data.html);
-  assert.equal(mock.state.draft.module_data[6].data.html,'<p>新的纸桥小结</p>');
-  const before=writes(mock).length;
-  await assert.rejects(save(mock,bundle,{compactSections:true}),/Compact layout conflicts/);
-  assert.equal(writes(mock).length,before);
+  const modules=mock.state.draft.module_data, summary=modules[0];
+  assert.deepEqual(modules.map(m=>m.info.component_id),[12,13,2,3,7]);
+  assert.deepEqual(modules.map(m=>m.info.name),['摘要','材料与仪器','实验操作','结果与讨论','上传文件']);
+  assert.match(summary.data.html,/虚构纸桥练习[^]*比较两种纸桥[^]*平铺组[^]*diagram-41/);
+  assert.doesNotMatch(summary.data.html,/Experimental Design|<h2>[^<]*摘要/);
+  assert.match(modules[3].data.html,/观察到桥面下弯[^]*本次拱形组[^]*练习册/);
+  assert.doesNotMatch(modules[3].data.html,/References|Cross-Check/);
+  await save(mock,{...bundle,conclusionHtml:'<p>新的纸桥小结</p>'});
+  assert.equal(mock.state.draft.module_data[0].info.real_id,summary.info.real_id);
+  assert.match(mock.state.draft.module_data[3].data.html,/新的纸桥小结/);
+  const next=await save(mock,classic);
+  assert.equal(next.verified,true);
+  assert.equal(mock.state.draft.module_data[0].data.html,'');
+  assert.equal(mock.state.draft.module_data[3].data.html,classic.resultsHtml);
+});
+
+test('overwrite puts purpose and design only in the abstract and clears previously mounted copies',async()=>{
+  const mock=makeMock({existing:true});
+  mock.state.modules.push(editor('Experimental Purpose',810),editor('Experimental Design',811));
+  mock.state.draft={module_data:[810,811].map(relay=>({info:{exp_module_relay_id:relay},data:{html:'<p>旧稿。</p>'}}))};
+  const original={...classic,purposeHtml:'<p>对比两种纸。</p>',designHtml:'<p>同样的折法。</p>'};
+  const preview=await save(mock,original,{previewOnly:true});
+  assert.deepEqual(preview.add,['abstract']);
+  assert.deepEqual(preview.clear,['purpose','design']);
+  assert.deepEqual(writes(mock),[]);
+  assert.ok((await save(mock,original)).verified);
+  const content=mock.state.draft.module_data;
+  assert.deepEqual(content.filter(m=>m.info.component_id===11).map(m=>m.data.html),['','']);
+  assert.equal(content.find(m=>m.info.component_id===12).data.html,'<p>对比两种纸。</p>\n<p>同样的折法。</p>');
+  assert.equal((JSON.stringify(content).match(/同样的折法/g)||[]).length,1);
+  assert.ok(!JSON.stringify(content).includes('旧稿'));
+  assert.ok(writes(mock).every(c=>c.fields?.get('componentId')!=='11'));
 });
 
 test('compact mode keeps all source prose and figures, writes only the original four components',async()=>{
@@ -121,7 +134,7 @@ test('moved pictures reuse verified same-origin bytes across editors without ano
   const result=await save(mock,bundle,{reuseExistingImages:true,fetchImpl});
   assert.equal(result.imagesUploaded,0);
   assert.equal(result.verified,true);
-  assert.equal(result.readback.editors.design.images,1);
+  assert.equal(result.readback.editors.abstract.images,1);
   assert.equal(loads,1);
   const client=createInElnClient({...context(mock),fetchImpl});
   assert.equal(await client.imageMatches('https://other.invalid'+imagePath,bytes),false);
@@ -151,7 +164,7 @@ test('read-only plans predict changed fields and blank modules and cannot create
   assert.deepEqual(writes(mock),[]);
   const bundle=compile();
   const plan=await save(mock,bundle,{previewOnly:true,keepTargetMetadata:true});
-  assert.deepEqual(plan.add,['abstract','purpose','design','conclusion','references']);
+  assert.deepEqual(plan.add,['abstract']);
   assert.deepEqual(plan.metadata,[]);
   assert.equal(plan.imagesToUpload,1);
   assert.equal(plan.attachmentsToUpload,0);
@@ -199,7 +212,7 @@ test('a repeated upload with the same content verifies every editor but sends no
   assert.equal(skipped.receiptConfirmed,false);
   assert.equal(skipped.readback.attachments,1);
   const checks=mock.state.calls.slice(before);
-  assert.equal(checks.filter(c=>c.route==='experiment/reload-module').length,4);
+  assert.equal(checks.filter(c=>c.route==='experiment/reload-module').length,3);
   assert.equal(checks.filter(c=>c.route==='experiment/view-exp').length,2);
   assert.equal(writes(mock).length,count);
   const changed=await save(mock,{...bundle,procedureHtml:'<p><strong>Fold.</strong></p>'},{skipUnchanged:true});
@@ -232,13 +245,13 @@ test('after a rejected save, empty optional slots are reused and returned to rea
   const bundle=compile();
   await assert.rejects(save(mock,bundle),/unconfirmed/);
   const before=mock.state.modules.map(m=>m.relay).sort();
-  assert.equal(before.length,9);
+  assert.equal(before.length,5);
   assert.equal(mock.state.draft,null);
   const result=await save(mock,bundle);
   assert.equal(result.verified,true);
   assert.equal(result.modulesAdded,0);
   assert.deepEqual(mock.state.modules.map(m=>m.relay).sort(),before);
-  assert.deepEqual(mock.state.modules.map(m=>m.id),[12,11,11,13,2,3,11,11,7]);
+  assert.deepEqual(mock.state.modules.map(m=>m.id),[12,13,2,3,7]);
 });
 
 test('HTTP 500 after committing an editor layout reports unconfirmed status and exact readback, without retry',async()=>{
@@ -252,7 +265,7 @@ test('HTTP 500 after committing an editor layout reports unconfirmed status and 
   assert.equal(result.saved,null);
   assert.equal(result.receiptConfirmed,false);
   assert.equal(result.receiptHttpStatus,500);
-  assert.equal(result.readback.editors.design.tables,1);
+  assert.equal(result.readback.editors.abstract.tables,1);
   assert.equal(writes(mock).filter(c=>c.route==='experiment/save-experiment').length,1);
   assert.doesNotMatch(JSON.stringify(result),/fictional-private-content/);
 });

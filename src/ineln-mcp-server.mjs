@@ -9,10 +9,11 @@ import { checkDraftAcknowledgement, createInElnClient, decodeTempData, isObject,
 import { renderTable } from './table-renderer.mjs';
 import { materialFields, publishDocxHeadless, PublicationError } from './ineln-headless-publisher.mjs';
 import { moduleTypeFromComponentId } from './ineln-view.mjs';
-import { optionalSections, sectionOfEditor, sections, isEditorType } from './record-sections.mjs';
+import { dailyBundle, optionalSections, sectionOfEditor, sections, isEditorType } from './record-sections.mjs';
 import { listTargets } from './ineln-targets-attachments.mjs';
 import { AuthError, createAuthSession, DEFAULT_AUTH_BASE, DEFAULT_ELN_BASE } from './ineln-auth.mjs';
 import { createCredentialStore } from './credential-store.mjs';
+import { recordTools, skillFile } from './record-tools.mjs';
 
 class ToolError extends Error {}
 function fail(message) { throw new ToolError(message); }
@@ -35,6 +36,13 @@ function schema(properties, required) {
 const idSchema = { anyOf: [{ type: 'string', minLength: 1 }, { type: 'integer' }] };
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
+const organizerTools = [
+  {name:'record_guide',description:'查看内置通用规则和整理技能。',inputSchema:schema({},[])},
+  {name:'open_record',description:'载入本次纯文本或 Markdown，返回第一批编号。只在内存中暂存，打开新稿会替换上一稿。',
+    inputSchema:schema({text:{type:'string',minLength:1,maxLength:262144}},['text'])},
+  ...recordTools.map(({function:fn})=>({name:fn.name,description:fn.description+' 使用当前批次的 batchId。',
+    inputSchema:schema({batchId:{type:'integer',minimum:1},...fn.parameters.properties},['batchId',...fn.parameters.required])})),
+];
 const connectionSchema = {
   base_url:string, eln_base:string, auth_base:string, cookie_file:string, credential_store_path:string, use_saved_credentials:boolean, mfa_code_info:{type:'object'},
   credentials:schema({account:string, password:string, mfaKey:string, mfaCodeInfo:{type:'object'}}, ['account','password']),
@@ -76,7 +84,7 @@ const toolList = [
       ...schema({
         exp_id: idSchema, payload: { type: 'object' }, bundle_path: { type: 'string' },
         template: { type: 'object', description: 'Locally verified base_data/module_data template for the same record.' },
-        module_map: { type: 'object', description: 'Map materials and editor sections (including design) to module IDs, dictionary keys, or {index:N}.' },
+        module_map: { type: 'object', description: 'Map materials, abstract, procedure and results to module IDs, dictionary keys, or {index:N}. Purpose and design share the native abstract.' },
         image_url_map: { type: 'object', additionalProperties: { type: 'string' },
           description: 'Map local media paths to already verified, browser-accessible image URLs.' },
       }, ['exp_id']),
@@ -228,7 +236,7 @@ function mergeWire(current, incoming, expId, template = false) {
   };
 }
 
-function selectRole(modules, role, selector) {
+function selectRole(modules, role, selector, optional=false) {
   const expected = role === 'materials' ? 'define_data' : 'editor_data';
   const choices = modules.filter(entry => entry.type === expected && (role!=='materials' ||
     !entry.module.info?.component_type || String(entry.module.info.component_type)==='2'));
@@ -239,9 +247,10 @@ function selectRole(modules, role, selector) {
     return onlyOne(choices.filter(item => item.key === String(selector) || item.ids.includes(String(selector))));
   }
   if (selector !== undefined) fail('Invalid module selector.');
-  return onlyOne(choices.filter(item => [item.key, ...item.names].some(name =>
+  const matches=choices.filter(item => [item.key, ...item.names].some(name =>
     typeof name === 'string' && (roles[role].includes(name.trim().replace(/\s+/g, ' ').toLowerCase()) ||
-      sectionOfEditor(name)===role))));
+      sectionOfEditor(name)===role)));
+  return optional && matches.length===0 ? null : onlyOne(matches);
 }
 
 function verifiedUrl(value) {
@@ -292,6 +301,7 @@ function applyBundle(draft, bundle, mapping, imageMap) {
       !bundle.materialsRows.every(row => Array.isArray(row) && row.length === 6 && row.every(v => typeof v === 'string'))) {
     fail('Unsupported DOCX bundle layout.');
   }
+  bundle=dailyBundle(bundle);
   const manifest = new Set();
   for (const item of bundle.media) {
     const path = item?.mediaPath;
@@ -303,9 +313,9 @@ function applyBundle(draft, bundle, mapping, imageMap) {
   const chosen = new Set();
   const referenced = new Set();
   for (const role of sections) {
-    const html = bundle[role + 'Html'];
-    if (!html) continue;
-    const selected = selectRole(modules, role, mapping[role]);
+    const html = bundle[role + 'Html'] ?? '';
+    const selected = selectRole(modules, role, mapping[role], !html);
+    if (!selected) continue;
     if (chosen.has(selected)) fail('Editor sections require different target modules.');
     chosen.add(selected);
     const data = selected.module?.data;
@@ -314,8 +324,8 @@ function applyBundle(draft, bundle, mapping, imageMap) {
     }
     data.html = replaceImages(html, imageMap, manifest, referenced);
   }
-  if (bundle.materialsRows.length) {
-    const selected = selectRole(modules, 'materials', mapping.materials);
+  const selected = selectRole(modules, 'materials', mapping.materials, !bundle.materialsRows.length);
+  if (selected) {
     const data = selected.module?.data;
     if (isObject(selected.module.info) && isObject(data?.field_key) && Array.isArray(data.field_value)) {
       const material = materialFields(bundle.materialsRows);
@@ -393,7 +403,8 @@ const optionNames = {base_url:'baseUrl', eln_base:'elnBase', auth_base:'authBase
 
 function validInput(value, rule) {
   if (rule.anyOf) return rule.anyOf.some(r => validInput(value, r));
-  if (rule.type === 'array') return Array.isArray(value) && value.every(v => validInput(v, rule.items));
+  if (rule.type === 'array') return Array.isArray(value) && value.length>=(rule.minItems ?? 0) &&
+    value.length<=(rule.maxItems ?? Infinity) && value.every(v => validInput(v, rule.items));
   if (rule.type === 'object') {
     if (!isObject(value)) return false;
     if (rule.required?.some(k => !has(value, k))) return false;
@@ -402,7 +413,8 @@ function validInput(value, rule) {
         : typeof rule.additionalProperties === 'object' ? validInput(v, rule.additionalProperties) : true);
   }
   if (rule.type === 'integer') return Number.isSafeInteger(value) && (rule.minimum == null || value >= rule.minimum);
-  return typeof value === rule.type && !(rule.minLength && value.length < rule.minLength);
+  return typeof value === rule.type && !(rule.minLength && value.length < rule.minLength) &&
+    !(rule.maxLength && value.length>rule.maxLength);
 }
 
 async function publicationOptions(args, storeFactory = createCredentialStore) {
@@ -439,6 +451,34 @@ async function publicationOptions(args, storeFactory = createCredentialStore) {
   return options;
 }
 
+// A separate tool list and dispatch path: an organizing host never gets an
+// account, path reader, publisher or any method that can write a draft.
+async function organize(deps,name,args) {
+  if (name==='record_guide') return {agent:await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8'),
+    skill:await readFile(skillFile,'utf8')};
+  let state;
+  if (name==='open_record') {
+    const {compileTextBuffer}=await import('./pdf-record-compiler.mjs');
+    const {createRecordSession}=await import('./local-ai-assistant.mjs');
+    if (!args.text.trim()) fail('请输入原稿。');
+    state=createRecordSession(compileTextBuffer(args.text,{fileName:'记录.md',titlePlaceholder:true}));
+  } else {
+    if (!deps.record || args.batchId!==deps.batchId) fail('请使用 open_record 返回的当前批次编号。');
+    const {batchId,...params}=args;
+    state=deps.record.call(name,params);
+    if (name!=='place_record' || state.issues) return state;
+  }
+  if (state.done) {
+    deps.record=null;
+    const {metadata,materialsRows,abstractHtml,procedureHtml,resultsHtml}=dailyBundle(state.bundle);
+    return {done:true,...(state.restoredSections?{restoredSections:state.restoredSections}:{}),
+      preview:{metadata,materialsRows,abstractHtml,procedureHtml,resultsHtml}};
+  }
+  deps.record=state;
+  deps.batchId=(deps.batchId ?? 0)+1;
+  return {done:false,batchId:deps.batchId,batch:state.batch,totalBatches:state.totalBatches,input:state.request};
+}
+
 async function dispatch(req, deps) {
   if (!isObject(req) || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
     return rpcError(null, -32600, 'Invalid Request');
@@ -447,24 +487,29 @@ async function dispatch(req, deps) {
   const id = req.id;
   if (typeof id !== 'string' && !Number.isSafeInteger(id)) return rpcError(null, -32600, 'Invalid Request');
   const result = value => ({ jsonrpc: '2.0', id, result: value });
+  const tools=deps.organizeOnly ? organizerTools : toolList;
   switch (req.method) {
     case 'initialize': {
       const wanted = req.params?.protocolVersion;
       return result({
         protocolVersion: supportedVersions.includes(wanted) ? wanted : supportedVersions[0],
-        capabilities: { tools: {} }, serverInfo: { name: 'ineln-draft', version: '1.1.0' },
+        capabilities: { tools: {} }, serverInfo: { name: deps.organizeOnly?'ineln-organize':'ineln-draft', version: '1.1.0' },
       });
     }
     case 'ping': return result({});
-    case 'tools/list': return result({ tools: toolList });
+    case 'tools/list': return result({ tools });
     case 'tools/call': {
-      const args = req.params?.arguments;
-      const tool = toolList.find(entry => entry.name === req.params?.name);
+      const args = req.params?.arguments ?? (deps.organizeOnly?{}:undefined);
+      const tool = tools.find(entry => entry.name === req.params?.name);
       if (!isObject(args) || !tool || !tool.inputSchema.required.every(key => has(args, key)) ||
           Object.keys(args).some(key => !has(tool.inputSchema.properties, key))) {
         return rpcError(id, -32602, 'Invalid tool name or arguments');
       }
       try {
+        if (deps.organizeOnly) {
+          if (!validInput(args,tool.inputSchema)) return rpcError(id,-32602,'Invalid organizer arguments');
+          return result(textResult(await organize(deps,tool.name,args)));
+        }
         let value;
         if (tool.name === 'eln_render_table') value = (deps.render ?? renderTable)(args.input);
         else if (tool.name === 'eln_compile_docx') {
@@ -521,6 +566,10 @@ export async function runServer({ input = process.stdin, output = process.stdout
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  try { await runServer(); }
+  try {
+    const flags=process.argv.slice(2);
+    if (flags.length && (flags.length!==1 || flags[0]!=='--organize-only')) throw new Error('Unknown mode');
+    await runServer({organizeOnly:flags[0]==='--organize-only'});
+  }
   catch { process.stderr.write('The local MCP transport stopped.\n'); process.exitCode = 1; }
 }

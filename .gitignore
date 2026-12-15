@@ -21,6 +21,7 @@ eln_password*
 *.log
 *.tap
 agent-override.md
+eln-organize-override.md
 connection.txt
 *-compiled/
 *.docx

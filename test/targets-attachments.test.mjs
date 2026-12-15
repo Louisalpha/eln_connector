@@ -145,7 +145,7 @@ test('real disk Word and extra attachment bind to the discovered upload relay an
     if (route !== 'experiment/view-exp' || !uploaded.length) return reply;
     const json = await reply.json();
     const html = uploaded.map(f => '<div class="file_up_box" data-id="'+f.fileId+'"><input name="file_name" value="'+f.fileName+'"></div>').join('');
-    json.data.contentHtml = json.data.contentHtml.replace(/(<input class="title_input" value="Upload File">)/, '$1'+html);
+    json.data.contentHtml = json.data.contentHtml.replace(/(<input class="title_input" value="上传文件">)/, '$1'+html);
     return Response.json(json);
   });
   const cookieFilePath = path.join(dir,'fixture.txt');

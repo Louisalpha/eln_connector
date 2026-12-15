@@ -78,8 +78,8 @@ export function defaultCredentialPath() {
 }
 
 // Keep each optional CLI store separate, just as separate DPAPI files are on Windows.
-function macKeychain(filePath, provider, protectedCredentials) {
-  const service = 'com.integle.eln-connector' + (filePath
+function macKeychain(filePath, provider, protectedCredentials, suffix) {
+  const service = 'com.integle.eln-connector' + suffix + (filePath
     ? '.' + createHash('sha256').update(path.resolve(filePath)).digest('hex') : '');
   const helper = fileURLToPath(new URL('../launcher/keychain.js', import.meta.url));
   const invoke = async (mode, value) => {
@@ -104,14 +104,33 @@ function macKeychain(filePath, provider, protectedCredentials) {
   };
 }
 
-export function createCredentialStore({ filePath, platform = process.platform, provider = runHelper, onLog, rememberSecret } = {}) {
+export function createCredentialStore(options = {}) {
+  return encryptedStore(options,credentials,'');
+}
+
+// A distinct credential scope prevents a login update or logout from replacing
+// the model key. No plaintext fallback, even if a system helper is unavailable.
+export function createAiKeyStore(options = {}) {
+  const platform=options.platform ?? process.platform;
+  if (!['win32','darwin'].includes(platform)) throw Error('当前系统不支持加密保存校内 API Key。');
+  const filePath=options.filePath ?? (platform==='darwin' ? undefined :
+    path.join(path.dirname(defaultCredentialPath()),'campus-ai.dpapi.json'));
+  return encryptedStore({...options,filePath},value=>{
+    const {baseUrl,apiKey,model=''}=value ?? {};
+    if (typeof baseUrl!=='string' || !baseUrl || typeof apiKey!=='string' || !/^[\x21-\x7e]{1,8192}$/.test(apiKey) ||
+        typeof model!=='string' || model.length>256 || /[\x00-\x1f\x7f]/.test(model)) throw Error('校内模型凭据无效。');
+    return {baseUrl,apiKey,model};
+  },'.campus-ai');
+}
+
+function encryptedStore({ filePath, platform = process.platform, provider = runHelper, onLog, rememberSecret },validate,suffix) {
   function protectedCredentials(value) {
-    const checked = credentials(value);
-    for (const field of Object.values(checked)) rememberSecret?.(field);
+    const checked = validate(value);
+    for (const field of suffix ? [checked.apiKey] : Object.values(checked)) rememberSecret?.(field);
     return checked;
   }
   if (platform !== 'darwin') filePath ??= defaultCredentialPath();
-  const store = platform === 'darwin' ? macKeychain(filePath, provider, protectedCredentials) : {
+  const store = platform === 'darwin' ? macKeychain(filePath, provider, protectedCredentials, suffix) : {
     async has() {
       try { await access(filePath); return true; }
       catch (error) { if (error.code === 'ENOENT') return false; throw error; }

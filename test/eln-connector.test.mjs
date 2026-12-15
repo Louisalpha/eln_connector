@@ -425,7 +425,7 @@ test('DOCX compiles body relationships, metadata, short rows and separate result
   const compiled = compileDocxBuffer(buffer, { fileName: 'synthetic.docx' });
   assert.equal(compiled.metadata.title, 'Synthetic layout study');
   assertEditorTables(compiled.procedureHtml);
-  assertEditorTables(compiled.resultsHtml);
+  assert.doesNotMatch(compiled.procedureHtml,/Materials and Instruments|Mock stand/);
   assert.equal(compiled.metadata.keywords, 'mock; layout');
   for (const field of ['researcher', 'startDate', 'endDate']) assert.equal(compiled.metadata[field], '');
   assert.match(compiled.auditNotes.join(' '), /待补/);
@@ -441,11 +441,11 @@ test('DOCX compiles body relationships, metadata, short rows and separate result
   assert.equal(image.mimeType, 'image/png');
   assert.ok(compiled.procedureHtml.includes('data:image/png;base64,' + image.base64));
   assert.ok(compiled.resultsHtml.includes('data:image/png;base64,' + image.base64));
-  assert.match(compiled.resultsHtml, /Section Heading/);
-  assert.match(compiled.resultsHtml, /Pooled Fractions \/ Notes/);
+  assert.doesNotMatch(compiled.resultsHtml, /Purification Step Overview|Section Heading|Pooled Fractions \/ Notes/);
   assert.match(compiled.resultsHtml, /Collect tubes A2–A3\./);
   assert.match(compiled.resultsHtml, /Collect tubes B4–B5\./);
-  assert.match(compiled.resultsHtml, /Record Cross-Check Notes/);
+  assert.doesNotMatch(compiled.resultsHtml, /Record Cross-Check Notes/);
+  assert.ok(Array.isArray(compiled.auditNotes));
   const mapped = compileDocxBuffer(buffer, { imageUrlMap: { 'media/image1.png': '/synthetic/view/overview.png' } });
   assert.ok(mapped.procedureHtml.includes('/synthetic/view/overview.png'));
   assert.ok(!mapped.procedureHtml.includes('data:image/png;base64,'));
@@ -592,9 +592,9 @@ test('MCP executable initializes, lists tools, renders and publishes through its
   assert.match(responses[2].result.content[0].text, /border-top: 1.5pt solid #000000/);
   const published = JSON.parse(responses[3].result.content[0].text);
   assert.equal(published.verified, true);
-  assert.equal(published.modulesAdded, 4);
+  assert.equal(published.modulesAdded, 5);
   assert.equal(published.readback.images, 2);
-  assert.equal(published.readback.tables, 3);
+  assert.equal(published.readback.tables, 1);
 });
 
 test('MCP binds the viewed record, keeps attachments and existing links, rejects mismatched identity and revision', async () => {
@@ -644,6 +644,7 @@ test('offline file bundle can populate a verified empty-record template through 
     { id: 'm', name: 'Materials & Instruments', type: 'define_data', data: { rows: [] } },
     { id: 'p', name: 'Experimental Procedure', type: 'editor_data', data: { html: '', links: [] } },
     { id: 'r', name: 'Results & Discussion', type: 'editor_data', data: { html: '', links: [] } },
+    { id: 'a', name: '摘要', type: 'editor_data', data: { html: '', links: [] } },
   ] };
   const writes = [];
   const client = {
@@ -661,7 +662,8 @@ test('offline file bundle can populate a verified empty-record template through 
   assert.equal(writes[0].base_data.title, 'Synthetic layout study');
   assert.deepEqual(writes[0].module_data[0].data.rows, bundle.materialsRows);
   assert.match(writes[0].module_data[1].data.html, /src="\/synthetic\/view\/overview\.png"/);
-  assert.match(writes[0].module_data[2].data.html, /Record Cross-Check Notes/);
+  assert.doesNotMatch(writes[0].module_data[2].data.html, /Record Cross-Check Notes/);
+  assert.match(writes[0].module_data[3].data.html,/Purpose:/);
 });
 
 const syntheticBundle = fileURLToPath(new URL('../examples/synthetic-output/bundle.json', import.meta.url));
@@ -697,7 +699,7 @@ function assertRequests({ baseUrl, state }) {
     if (route === routes.reload) {
       assert.equal(method, 'GET');
       assert.equal(url.searchParams.get('for_edit'), '0');
-      assert.ok(components.some(mod => String(mod.relay) === url.searchParams.get('relay_id')));
+      assert.ok(state.modules.some(mod => String(mod.relay) === url.searchParams.get('relay_id')));
     } else {
       assert.equal(method, 'POST');
       if (route === routes.upload) {
@@ -713,24 +715,25 @@ function assertRequests({ baseUrl, state }) {
   }
 }
 
-test('empty editable record gets four modules in sequence, authoritative relay IDs and one real multipart image', async t => {
+test('empty editable record gets five native modules in sequence, authoritative relay IDs and one real multipart image', async t => {
   const mock = await startMock(t);
   const answer = await publish(mock);
   assert.equal(answer.saved, true);
   assert.equal(answer.verified, true);
-  assert.equal(answer.modulesAdded, 4);
+  assert.equal(answer.modulesAdded, 5);
   assert.equal(answer.imagesUploaded, 1);
   assert.equal(answer.readback.attachments, 0);
   assert.ok(!JSON.stringify(answer).includes(dummyValue.split('=')[1]));
   assertRequests(mock);
   const { draft, calls } = mock.state;
   const order = calls.map(call => call.route).filter(route => route !== routes.reload);
-  assert.deepEqual(order, [routes.view, routes.add, routes.add, routes.add, routes.add,
+  assert.deepEqual(order, [routes.view, routes.add, routes.add, routes.add, routes.add, routes.add,
     routes.view, routes.upload, routes.save, routes.view]);
   const additions = calls.filter(call => call.route === routes.add);
-  const names = ['Materials & Instruments', 'Experimental Procedure', 'Results & Discussion', 'Upload File'];
+  const native=[{id:12,relay:1200,type:'abstract_data'},...components];
+  const names = ['摘要', '材料与仪器', '实验操作', '结果与讨论', '上传文件'];
   for (const [index, { fields }] of additions.entries()) {
-    const mod = components[index];
+    const mod = native[index];
     assert.deepEqual(Object.fromEntries(fields), {
       type: '1', id: expId, componentId: String(mod.id), name: names[index], class: String(index + 1),
       ...(mod.id === 13 ? { componentType: '2' } : {}),
@@ -742,9 +745,9 @@ test('empty editable record gets four modules in sequence, authoritative relay I
     weather_json: JSON.stringify({ create_weather: 'Cloudy',
       create_temperature: '19', create_humidity: '47' }), define_item: '[]', last_tab_open_time: '1712345671',
   });
-  assert.equal(draft.module_data.length, 4);
+  assert.equal(draft.module_data.length, 5);
   for (const [index, entry] of draft.module_data.entries()) {
-    const mod = components[index];
+    const mod = native[index];
     assert.deepEqual(Object.keys(entry).sort(), ['data', 'info']);
     const { info } = entry;
     assert.equal(info.name, names[index]);
@@ -763,10 +766,13 @@ test('empty editable record gets four modules in sequence, authoritative relay I
   const bundle = JSON.parse(await readFile(syntheticBundle, 'utf8'));
   const bytes = await readFile(new URL('../examples/synthetic-output/' + bundle.media[0].mediaPath, import.meta.url));
   assert.deepEqual(Buffer.from(await file.arrayBuffer()), bytes);
-  const [,procedure, results, attachment] = draft.module_data;
+  const [abstract,,procedure, results, attachment] = draft.module_data;
+  assert.match(abstract.data.html,/Purpose:/);
   const displayedSrc = new URL(imagePath, mock.baseUrl).href;
+  assertEditorTables(procedure.data.html);
+  assert.doesNotMatch(procedure.data.html,/Mock stand|Experimental Procedure|Materials and Instruments/);
+  assert.doesNotMatch(results.data.html,/<table\b|Purification Step Overview/);
   for (const { data } of [procedure, results]) {
-    assertEditorTables(data.html);
     const [src] = [...data.html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"/gi)].map(match => match[1]);
     assert.ok(src);
     assert.equal(new URL(src, mock.baseUrl).href, displayedSrc);
@@ -794,8 +800,8 @@ test('existing modules retain their relay IDs and attachment and send all six as
   assert.equal(materials.info.component_id, 13);
   assert.deepEqual(JSON.parse(materials.info.config).column_config, materialColumns);
   assert.deepEqual(materials.data.field_key, {
-    upload_file: '文件', field1: 'Name', field2: 'Batch No.', field3: 'Specifications',
-    field4: 'Item / model', field5: 'Manufacturer.', field6: 'Remarks',
+    upload_file: '文件', field1: '名称', field2: '批号', field3: '规格',
+    field4: '货号 / 型号', field5: '生产厂家', field6: '备注',
   });
   const grid = JSON.parse(await readFile(gridBundle, 'utf8'));
   const expected = grid.materialsRows.map(row => ({
@@ -881,22 +887,22 @@ test('missing materials controls break both reads with 错误 (#8), then the rep
   assert.equal(stderr, '');
   const result = JSON.parse(stdout);
   assert.deepEqual([result.saved, result.verified, result.modulesAdded, result.imagesUploaded,
-    result.readback.materialRows, result.readback.tables, result.readback.images], [true, true, 0, 1, 4, 3, 2]);
+    result.readback.materialRows, result.readback.tables, result.readback.images], [true, true, 1, 1, 4, 1, 2]);
   if (mock.fetchImpl !== globalThis.fetch) {
     // An in-memory worker owns its own mock. Exercise the same request sequence on this test's mock.
     await publish(mock, { repairMaterialsRelayId: materialRelay, reuseExistingImages: true });
   }
   const apiRoutes = mock.state.calls.map(call => call.route).filter(Boolean);
-  assert.deepEqual(apiRoutes, [routes.repair, routes.view, routes.upload, routes.save, routes.view, routes.reload, routes.reload]);
+  assert.deepEqual(apiRoutes, [routes.repair, routes.view, routes.add, routes.view, routes.upload, routes.save, routes.view, routes.reload, routes.reload, routes.reload]);
   const form = mock.state.calls[0].fields;
   const prefix = 'module_data[info]';
   assert.equal(form.get('exp_id'), expId);
   assert.equal(form.get(prefix + '[encode_type]'), 'gzip');
-  const [materials, procedure, results] = mock.state.draft.module_data;
+  const [,materials, procedure, results] = mock.state.draft.module_data;
   assert.deepEqual(Object.fromEntries(form), {
     exp_id: expId,
     [prefix + '[component_id]']: '13', [prefix + '[component_type]']: '2',
-    [prefix + '[name]']: 'Materials & Instruments', [prefix + '[class]']: '1',
+    [prefix + '[name]']: '材料与仪器', [prefix + '[class]']: '1',
     [prefix + '[real_id]']: materialRelay, [prefix + '[exp_module_relay_id]']: materialRelay,
     [prefix + '[config]']: materials.info.config, [prefix + '[encode_type]']: 'gzip',
     'module_data[data]': encodeTempData(materials.data),
@@ -913,7 +919,7 @@ test('reuse falls back to one upload when either editor has unmatched or unsuppo
     assert.equal(result.verified, true);
     assert.equal(result.imagesUploaded, 1);
     assert.equal(mock.state.calls.filter(call => call.route === routes.upload).length, 1);
-    assert.ok(mock.state.draft.module_data.slice(1, 3).every(module => module.data.html.includes(imagePath)));
+    assert.ok(mock.state.draft.module_data.slice(2, 4).every(module => module.data.html.includes(imagePath)));
   }
 });
 
@@ -1004,10 +1010,10 @@ test('publisher CLI accepts a bundle and local header file and emits only its ve
   assert.equal(answer.verified, true);
   assert.ok(!Object.hasOwn(answer.readback, 'title'));
   assert.ok(!Object.hasOwn(answer.readback, 'keywords'));
-  assert.equal(answer.modulesAdded, 4);
+  assert.equal(answer.modulesAdded, 5);
   assert.equal(answer.imagesUploaded, 1);
   assert.equal(answer.readback.materialRows, 4);
-  assert.equal(answer.readback.tables, 3);
+  assert.equal(answer.readback.tables, 1);
   assert.equal(answer.readback.images, 2);
 });
 
@@ -1127,4 +1133,66 @@ test('MCP dispatch converts headless tool arguments to the publisher interface',
     verify: true, title: args.title, keywords: args.keywords,
   })) assert.equal(options[key], value, key);
   assert.deepEqual(JSON.parse(reply.result.content[0].text), { saved: true, verified: true });
+});
+
+test('organizer-only MCP offers no login, file, network or draft actions and validates each batch',async()=>{
+  let calls=0;
+  const forbidden=()=>{calls++;throw Error('must not reach a publishing dependency');};
+  const call=(id,name,args={})=>({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}});
+  const lines=Array.from({length:57},(_,i)=>'第 '+(i+1)+' 张纸已贴好。');
+  const replies=await mcpExchange([handshake,{jsonrpc:'2.0',id:2,method:'tools/list'},
+    call(3,'record_guide'),call(4,'open_record',{input_path:'fictional.md'}),
+    call(5,'eln_publish_docx_headless',{exp_id:12}),call(6,'eln_save_draft',{}),
+    call(7,'open_record',{text:'# 卡片登记\n'+lines.join('\n')}),
+    call(8,'check_layout',{batchId:1,abstract:[],procedure:[1,1],results:[56]}),
+    call(9,'place_record',{batchId:1,abstract:[],procedure:[1],results:[]}),
+    call(10,'place_record',{batchId:1,abstract:[],procedure:Array.from({length:55},(_,i)=>i+1),results:[]}),
+    call(11,'place_record',{batchId:1,abstract:[],procedure:[1,2],results:[]}),
+    call(12,'place_record',{batchId:2,abstract:[],procedure:[1,2],results:[]}),
+    call(13,'check_layout',{batchId:2,abstract:[],procedure:[],results:[]}),
+  ],{organizeOnly:true,createCredentialStore:forbidden,createAuthSession:forbidden,
+    publishDocxHeadless:forbidden,compileDocx:forbidden,listTargets:forbidden});
+  const read=id=>JSON.parse(replies[id-1].result.content[0].text);
+  assert.equal(replies[0].result.serverInfo.name,'ineln-organize');
+  assert.deepEqual(replies[1].result.tools.map(t=>t.name),['record_guide','open_record','place_record','inspect_table','check_layout']);
+  assert.match(read(3).skill,/name: eln-organize/);
+  assert.match(read(3).agent,/鹰谷/);
+  for(const id of [4,5,6])assert.equal(replies[id-1].error.code,-32602);
+  assert.equal(read(7).input.blocks.length,55);
+  assert.equal(read(7).batchId,1);
+  assert.deepEqual(read(8).duplicate,[1]);
+  assert.deepEqual(read(8).unknown,[56]);
+  assert.equal(read(9).issues.missing.length,54);
+  assert.equal(read(10).batchId,2);
+  assert.equal(read(10).input.blocks.length,2);
+  assert.equal(replies[10].result.isError,true);
+  assert.equal(read(12).done,true);
+  assert.ok(lines.every(line=>read(12).preview.procedureHtml.includes(line)));
+  assert.equal(replies[12].result.isError,true);
+  assert.equal(calls,0);
+});
+
+test('the dedicated organizer command serves a real stdio preview and rejects publishing regardless of environment',async t=>{
+  const worker=new Worker(new URL('../src/ineln-mcp-server.mjs',import.meta.url),{
+    stdin:true,stdout:true,stderr:true,argv:['--organize-only'],
+    env:{INELN_BASE_URL:'https://disabled.invalid',INELN_COOKIE_FILE:'unused-mock-cookie'},
+  });
+  t.after(()=>worker.terminate());
+  const exited=once(worker,'exit'),chunks=[],errors=[];
+  worker.stdout.on('data',s=>chunks.push(s));worker.stderr.on('data',s=>errors.push(s));
+  const req=(id,name,args)=>({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}});
+  for(const command of [handshake,initialized,req(2,'open_record',{text:'# 纸片\n想比较厚度。\n取了两个纸片。\n两者厚度相同。'}),
+    req(3,'place_record',{batchId:1,abstract:[1],procedure:[2],results:[3]}),
+    req(4,'eln_save_draft',{exp_id:'1',bundle_path:'unused.json'})])worker.stdin.write(JSON.stringify(command)+'\n');
+  worker.stdin.end();
+  assert.deepEqual(await exited,[0]);
+  assert.equal(errors.length,0);
+  const [init,open,place,forbidden]=Buffer.concat(chunks).toString().trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(init.result.serverInfo.name,'ineln-organize');
+  assert.equal(JSON.parse(open.result.content[0].text).input.blocks.length,3);
+  const preview=JSON.parse(place.result.content[0].text).preview;
+  assert.match(preview.abstractHtml,/比较厚度/);
+  assert.match(preview.procedureHtml,/两个纸片/);
+  assert.match(preview.resultsHtml,/厚度相同/);
+  assert.equal(forbidden.error.code,-32602);
 });

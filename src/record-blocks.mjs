@@ -178,10 +178,32 @@ function measurements(doc) {
   return numbers;
 }
 
+// Preserve links, emphasis, superscripts and subscripts if one source
+// paragraph is distributed across native editors. Only slice a verified run
+// of the original text. Never accept markup proposed by the model.
+function sliceParagraph(html, start, value) {
+  const end=start+value.length;
+  let cursor=0;
+  function slice(node,depth) {
+    if (depth>80 || cursor>=end) return '';
+    if (typeof node==='string' || node.tag==='br') {
+      const text=typeof node==='string'?node:'\n',from=cursor;
+      cursor+=text.length;
+      if (cursor<=start) return '';
+      return typeof node==='string'?escape(text.slice(Math.max(0,start-from),end-from)):'<br>';
+    }
+    const inside=node.children.map(child=>slice(child,depth+1)).join('');
+    if (!inside || node.tag==='#document') return inside;
+    return html.slice(node.start,node.openEnd)+inside+html.slice(node.closeStart,node.end);
+  }
+  const fragment=slice(parseHtml(html),0);
+  return fragment && htmlText(parseHtml(fragment))===value ? fragment : '';
+}
+
 export function blocksToBundle(doc, baseBundle) {
   const raw = new Map(), source = readBundle(baseBundle, raw);
   const original = new Map(allBlocks(source).map(b=>[b.id,b]));
-  const used = new Set(), warnings = [];
+  const used = new Set(), warnings = [], fragments=new WeakMap();
   const counts = Object.fromEntries(Object.values(prefix).map(p=>{
     const n = baseBundle.recordBlockCounters?.[p];
     return [p,Number.isSafeInteger(n) && n>=0 && n<999999999 ? n : 0];
@@ -230,7 +252,15 @@ export function blocksToBundle(doc, baseBundle) {
         b.cellFigures = b.cellFigures.filter(f=>grid[f.row]?.[f.column] !== undefined && allowedFigure(f));
         if (!b.cellFigures.length) delete b.cellFigures;
       }
-      return [assign(b,section,input.id)];
+      const resultBlock=assign(b,section,input.id);
+      const prior=original.get(input.id),offset=input.sourceStart;
+      if (b.kind==='paragraph' && prior?.kind==='paragraph' && raw.has(prior) &&
+          Number.isSafeInteger(offset) && offset>=0 && b.text!==prior.text &&
+          prior.text.slice(offset,offset+b.text.length)===b.text) {
+        const html=sliceParagraph(raw.get(prior),offset,b.text);
+        if (html) fragments.set(resultBlock,html);
+      }
+      return [resultBlock];
     });
   }
   for (const m of media) {
@@ -254,6 +284,7 @@ export function blocksToBundle(doc, baseBundle) {
   if (numericCheck.repeated.length) warnings.push('原有数字出现次数增加：'+numericCheck.repeated.join('、')+'，请核对标题、材料表和正文是否重复登记。');
   function img(f) { return '<img src="'+escape(f.mediaPath)+'" alt="'+escape(f.alt)+'" style="max-width:100%;height:auto" />'; }
   function render(b) {
+    if (fragments.has(b)) return fragments.get(b);
     const prior = original.get(b.id);
     if (raw.has(prior) && isDeepStrictEqual(b,prior)) return raw.get(prior);
     if (b.kind === 'heading') return '<h'+b.level+'>'+span(b.text)+'</h'+b.level+'>';
@@ -274,12 +305,18 @@ export function blocksToBundle(doc, baseBundle) {
   }
   const bundle = {...baseBundle,metadata:result.metadata,materialsRows:result.materialsRows,recordBlockIds:{},
     recordBlockCounters:counts,recordSourceNumbers:[...before]};
+  // Once the user or the model has arranged the document, respect that order.
+  delete bundle.recordReadingOrder;
+  if (bundle.metadata.title!==bundle.titlePlaceholder) delete bundle.titlePlaceholder;
   for (const section of sections) {
     const list = result[section+'Blocks'];
     bundle[section+'Html'] = list.map(render).join('\n');
     bundle.recordBlockIds[section] = list.map(b=>b.id);
   }
-  result.auditNotes = [...new Set([...result.auditNotes,...warnings])];
+  // Recompute actionable number differences for this revision. An edit that
+  // restores a value should also clear the old alert.
+  result.auditNotes = [...new Set([...result.auditNotes.filter(note=>
+    !/^(?:原记录数值减少或遗漏|出现原记录未记载或重复的数值|原有数字出现次数增加)[：:]/.test(note)),...warnings])];
   bundle.auditNotes = result.auditNotes;
   return {bundle,blocks:result,warnings:[...new Set(warnings)],numericCheck};
 }

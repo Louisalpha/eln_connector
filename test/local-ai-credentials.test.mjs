@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createCredentialStore, defaultCredentialPath } from '../src/credential-store.mjs';
+import { createAiKeyStore, createCredentialStore, defaultCredentialPath } from '../src/credential-store.mjs';
 import {
   AiError, createLocalAiAssistant, DEFAULT_ALLOWED_AI_BASE_URLS,
   isPrivateAiAddress, normalizeAllowedAiBaseUrl, normalizeAllowedAiBaseUrls,
@@ -637,4 +637,48 @@ test('rate-limit backoff is bounded, observes long Retry-After and can be cancel
   quota = true;
   await assert.rejects(ai.organizeDetailed(bundle),e=>e.code==='QUOTA');
   assert.equal(hits,6);
+});
+
+test('Windows campus key can be reopened by a fresh DPAPI store using the same profile', {skip:process.platform!=='win32'}, async t=>{
+  const dir=await workDir(t);
+  const filePath=path.join(dir,'campus-ai.dpapi.json');
+  const value={apiKey:'fake-demo-key-01',model:'glm-5.3-flash',baseUrl:DEFAULT_ALLOWED_AI_BASE_URLS[0]};
+  const store=createAiKeyStore({filePath});
+  try {
+    assert.equal(await store.has(),false);
+    await store.save(value);
+    const envelope=await readFile(filePath,'utf8');
+    assert.ok(!envelope.includes(value.apiKey) && !envelope.includes(Buffer.from(JSON.stringify(value)).toString('base64')));
+    assert.deepEqual(Object.keys(JSON.parse(envelope)),['version','encrypted']);
+    assert.deepEqual(await createAiKeyStore({filePath}).load(),value);
+    await assert.rejects(store.save({...value,apiKey:'two\nlines'}),/无效/);
+    assert.deepEqual(await store.load(),value);
+  } finally {await store.clear();}
+  assert.equal(await store.load(),null);
+});
+
+test('macOS keeps login and campus key under separate services and off the command line',async()=>{
+  const passwords=new Map();
+  const apiKey='fictional-campus-example';
+  const provider=async ({command,args,stdin})=>{
+    assert.equal(command,'/usr/bin/osascript');
+    assert.ok(!args.join(' ').includes(apiKey));
+    const [op,id]=args.slice(-2);
+    if(op==='has') return passwords.has(id)?'present':'missing';
+    if(op==='load') return passwords.get(id) ?? 'missing';
+    if(op==='save') passwords.set(id,stdin);
+    if(op==='clear') passwords.delete(id);
+    return 'ok';
+  };
+  const options={platform:'darwin',provider};
+  const login=createCredentialStore(options),key=createAiKeyStore(options);
+  const account={account:'paper',password:'demo-only'};
+  const settings={apiKey,baseUrl:DEFAULT_ALLOWED_AI_BASE_URLS[1],model:''};
+  await login.save(account); await key.save(settings);
+  assert.equal(passwords.size,2);
+  assert.deepEqual(await createAiKeyStore(options).load(),settings);
+  await key.clear();
+  assert.equal(await key.has(),false);
+  assert.deepEqual(await login.load(),account);
+  assert.throws(()=>createAiKeyStore({platform:'linux'}),/不支持/);
 });

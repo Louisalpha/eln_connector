@@ -12,35 +12,77 @@ let currentBundle, currentRevision, currentSourceId;
 let previewSynchronized = true;
 let blocks = {procedureBlocks:[], resultsBlocks:[]};
 const editedDuringAi = new Set();
-let rendered={};
-const sectionLabels = {abstract:'摘要',purpose:'实验目的',design:'实验设计',procedure:'实验步骤',
-  results:'结果与讨论',conclusion:'结论',references:'参考文献'};
-const sections = Object.keys(sectionLabels);
+let rendered={},displayFields={},displayLabels={},issues=[];
+let resume,editing,textMode=false,selectedFile=null,savedAddress='',page=1;
+let progressState='',modelAvailable=true;
+const sectionLabels = {abstract:'摘要',purpose:'目的（摘要）',design:'设计（摘要）',procedure:'实验操作',
+  results:'结果与讨论',conclusion:'结论（结果）',references:'文献（结果）'};
+const sections=Object.keys(sectionLabels);
+const native=['abstract','procedure','results'];
 const initialSection={A:'abstract',O:'purpose',D:'design',P:'procedure',R:'results',C:'conclusion',F:'references'};
-const sectionOrder = ['abstract','purpose','design','materials','procedure','results','conclusion','references'];
-const mandatory = s=>s==='procedure' || s==='results';
-const viewId = s=>s==='procedure'?'document':s+'Document';
-const option = (value,label) => {
+const destinations={abstract:'abstract',purpose:'abstract',design:'abstract',procedure:'procedure',
+  results:'results',conclusion:'results',references:'results'};
+const viewId=s=>s==='procedure'?'document':s+'Document';
+const option=(value,label)=>{
   const el=document.createElement('option'); el.value=value; el.textContent=label; return el;
 };
-for (const s of sections) {
-  $('chatScope').append(option(s,'仅改'+sectionLabels[s]));
+for (const s of native) {
+  $('chatScope').append(option(({abstract:'overview',results:'discussion'})[s] || s,sectionLabels[s]));
   $('sectionFilter').append(option(s,sectionLabels[s]));
 }
-let resume, editing;
+function openDialog(id,focus) {
+  if (!$(id).open) $(id).showModal();
+  if (focus) $(focus).focus();
+}
+$('openSettings').onclick=()=>openDialog('settings');
+$('closeSettings').onclick=()=>$('settings').close();
+$('openEditor').onclick=()=>{renderBlockList();openDialog('editor','findBlock');};
+$('closeEditor').onclick=()=>$('editor').close();
+$('openChat').onclick=()=>openDialog('chatPanel','chatInput');
+$('closeChat').onclick=()=>$('chatPanel').close();
+for (const id of ['settings','editor','chatPanel']) $(id).addEventListener('click',e=>{
+  if(e.target!==$(id))return;
+  const {left,right,top,bottom}=$(id).getBoundingClientRect();
+  if(e.clientX<left||e.clientX>right||e.clientY<top||e.clientY>bottom) $(id).close();
+});
+
 function updateResume(progress) {
   resume=progress;
-  const canResume=Boolean(resume);
-  $('retryAi').textContent=canResume ? '从第 '+(resume.completedBatches+1)+' 批继续' : '重新执行 AI 整理';
-  $('restartAi').hidden=!canResume || aiRunning;
-  $('resumeInfo').hidden=$('publishProgressNote').hidden=!canResume;
-  $('resumeInfo').textContent=canResume?'已完成 '+resume.completedBatches+' / '+resume.totalBatches+
-    ' 批，剩余内容暂用原文。进度保存在当前工作台内存中，退出程序后清除。':'';
+  if (aiRunning) return;
+  const paused=Boolean(resume || progressState);
+  $('aiPanel').hidden=!paused;
+  $('resumeRow').hidden=!paused;
+  $('restartAi').hidden=!resume;
+  $('retryAi').hidden=paused;
+  $('aiProgress').hidden=!paused || !resume;
+  $('aiTime').textContent='';
+  $('publishProgressNote').hidden=!paused;
+  $('publishProgressNote').textContent=paused?'AI 整理未完成，将保存当前预览。':'';
+  if (!paused) return;
+  $('aiProgressLabel').textContent=progressState || '整理已暂停';
+  $('aiActivity').textContent='';
+  $('resumeInfo').textContent=resume?'已完成 '+resume.completedBatches+' / '+resume.totalBatches+' 批，未处理部分保留原文。':'原稿已保留。';
+  $('continueAi').textContent=resume?'继续第 '+(resume.completedBatches+1)+' 批':'重试';
+  if(resume) { $('aiProgress').max=resume.totalBatches; $('aiProgress').value=resume.completedBatches; }
+}
+function bodyHtml(bundle,s) {
+  return displayFields[s+'Html'] ?? bundle[s+'Html'] ?? '';
+}
+// A short record already shows the section titles. A sticky shortcut row is
+// useful when the paper grows beyond a screen, including after images load.
+if (typeof ResizeObserver==='function') {
+  const syncMap=()=>{
+    const height=$('recordBody').offsetHeight;
+    $('sectionNavigation').hidden=height<=window.innerHeight;
+  };
+  new ResizeObserver(syncMap).observe($('recordBody'));
+  window.addEventListener('resize',syncMap);
+  syncMap();
 }
 function drawEditors(bundle,force=false) {
-  for (const s of sections) {
-    const html=bundle[s+'Html'] || '';
-    $(s+'Card').hidden=!mandatory(s) && !html.trim();
+  for (const s of native) {
+    const html=bodyHtml(bundle,s);
+    $(s+'Card').hidden=s==='abstract' && !html.trim();
     if (force || rendered[s]!==html) renderPreview(viewId(s),html,bundle.media);
     rendered[s]=html;
   }
@@ -48,27 +90,99 @@ function drawEditors(bundle,force=false) {
 }
 function updateLayout() {
   if (!currentBundle) return;
-  const optional=sections.filter(s=>!mandatory(s) && currentBundle[s+'Html']?.trim());
-  const compact=$('compactSections').checked;
-  const names=sectionOrder.filter(s=>s==='materials'||mandatory(s)||!compact&&optional.includes(s))
-    .map(s=>s==='materials'?'材料与仪器':sectionLabels[s]);
-  $('publishLayout').textContent=names.join(' · ')+' · 附件。'+(optional.length ?
-    compact?'摘要、目的和设计放在步骤之前，结论和文献附在结果之后。':
-    '摘要使用鹰谷的摘要模块，目的、设计、结论和文献使用独立文本模块。只新增有内容的栏目。':'');
+  const names=[$('abstractCard').hidden?'':'摘要','材料与仪器','实验操作','结果与讨论'].filter(Boolean);
+  $('publishLayout').textContent=names.join(' · ');
+  $('saveTitle').textContent=$('title').value.trim() || $('filename').textContent;
+  const nav=$('sectionNavigation');
+  nav.replaceChildren();
+  for (const s of ['abstract','materials','procedure','results']) {
+    if ($(s+'Card').hidden) continue;
+    const jump=document.createElement('button');
+    jump.textContent=s==='materials'?'材料与仪器':sectionLabels[s];
+    jump.onclick=()=>{
+      $(s+'Card').scrollIntoView?.({block:'start'});
+      if(s!=='materials') $(viewId(s)).focus({preventScroll:true});
+    };
+    nav.append(jump);
+  }
 }
-$('compactSections').onchange=()=>{updateLayout();invalidateReport();};
+function renderIssues() {
+  const panel=$('audit'),list=panel.querySelector('ul');
+  list.replaceChildren();
+  panel.hidden=aiRunning || !issues.length;
+  if (panel.hidden) return;
+  $('reviewSummary').textContent=issues.length===1 ? issues[0].title+'，查看详情' : issues.length+' 类内容需要确认';
+  const ids=new Set(sections.flatMap(s=>(blocks[s+'Blocks']||[]).map(b=>b.id)));
+  for(const issue of issues) for(const detail of issue.details) {
+    const li=document.createElement('li');
+    li.textContent=detail;
+    for(const id of new Set(Array.from(detail.matchAll(/@([AODPRCF][1-9]\d*)\b/g),m=>m[1]))) {
+      if(!ids.has(id))continue;
+      const jump=document.createElement('button');
+      jump.textContent='定位 '+id;
+      jump.onclick=()=>{
+        $('sectionFilter').value='';
+        $('findBlock').value='@'+id;
+        renderBlockList();
+        openDialog('editor');
+      };
+      li.append(jump);
+    }
+    list.append(li);
+  }
+}
 function showServiceHint() {
-  const address=$('aiBase').value.trim();
-  const insecure=/^http:\/\//i.test(address) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)/i.test(address);
-  const campus=/^https?:\/\/console\.cfff\.fudan\.edu\.cn(?:\/|$)/i.test(address);
-  $('serviceHint').textContent=(insecure ? '此地址使用 HTTP，原文和 API Key 未经传输加密。' :
-    '启用 AI 后，文本将发送到所选服务。')+(campus ?
-    '校内接口使用 Chat Completions。请填小写模型 ID，如 deepseek-v4-flash 或 glm-5.3-flash。' : '离线导入不调用模型。');
-  $('serviceHint').dataset.error=String(insecure);
+  const address=$('aiBase').value;
+  const insecure=address.startsWith('http:');
+  const saved=Boolean(savedAddress && savedAddress===address);
+  $('storedKey').hidden=!saved;
+  $('enterKey').hidden=saved;
+  $('rememberKey').hidden=!modelAvailable;
+  $('serviceHint').textContent=insecure?'复旦 CFFF · HTTP 传输未加密，请在获准的校内网络使用。':'复旦 CFFF · 整理时将原文发给校内模型。';
+  $('addressHint').textContent=(insecure?'HTTP 不加密正文和 Key。':'HTTPS 需要校内服务提供有效证书。')+
+    (savedAddress && !saved?' 此地址不会使用另一个地址保存的 Key。':'');
 }
-$('aiBase').addEventListener('input',showServiceHint);
+function keyStatus(result,restore=false) {
+  savedAddress=result.saved?result.baseUrl:'';
+  modelAvailable=result.available!==false;
+  if(restore && savedAddress) {
+    $('aiBase').value=savedAddress;
+    if(result.model) {
+      const list=$('aiModel');
+      if(![...list.children].some(item=>item.value===result.model)) list.append(option(result.model,result.model));
+      list.value=result.model;
+    }
+  }
+  if(!restore || savedAddress)$('aiKey').value='';
+  updateEffort();
+  showServiceHint();
+}
+function updateEffort(previous=$('aiEffort').value) {
+  const model=$('aiModel').value;
+  const choices=[['auto','自动']];
+  const selectable=!model || ['deepseek-v4-flash','glm-5.3-flash'].includes(model);
+  if(model==='deepseek-v4-flash')choices.push(['none','关闭']);
+  if(selectable)choices.push(['low','低'],['high','高'],['max','最高']);
+  const effort=$('aiEffort');
+  effort.replaceChildren(...choices.map(([id,title])=>option(id,title)));
+  effort.value=choices.some(([id])=>id===previous)?previous:'auto';
+  effort.disabled=!selectable;
+  effort.title=selectable?'自动沿用校内服务设置。强度越高，等待可能越久。':'此模型沿用服务默认设置';
+}
+$('aiModel').onchange=()=>updateEffort();
+function modelsList(ids,selected='') {
+  const models=[...new Set(ids.filter(x=>typeof x==='string' && x.trim()))];
+  $('aiModel').replaceChildren(option('','自动选择'),...models.map(id=>option(id,id)));
+  $('aiModel').value=models.includes(selected)?selected:'';
+  updateEffort();
+  return models.length;
+}
+$('aiBase').onchange=()=>{
+  $('aiKey').value='';
+  modelsList(['deepseek-v4-flash','glm-5.3-flash']);
+  showServiceHint();
+};
 showServiceHint();
-
 
 function updateLogStats(summary) {
   if (!summary || ![summary.total,summary.warnCount,summary.errorCount].every(Number.isSafeInteger)) return;
@@ -101,10 +215,14 @@ async function exportLogs(scope) {
 $('exportAllLogs').onclick = () => exportLogs('all');
 $('exportWarnLogs').onclick = () => exportLogs('warn');
 
-function message(text, error = false) {
-  $('message').textContent = text;
-  $('message').dataset.error = String(error);
-  if ($('mfa').open) $('mfaStatus').textContent = text;
+let notification;
+function message(text,error=false) {
+  clearTimeout(notification);
+  const status=$('message');
+  status.textContent=text;
+  status.dataset.error=String(error);
+  if ($('mfa').open) $('mfaStatus').textContent=text;
+  if(text && !working) notification=setTimeout(()=>{status.textContent='';},error?8500:2800);
 }
 async function request(route, body, file, method = 'POST', extraHeaders = {}) {
   const headers = { 'X-Local-Token': token, ...extraHeaders };
@@ -137,28 +255,34 @@ function run(callback, status = '') {
     if (working) return;
     working = true;
     $('targetType').disabled = true;
+    const button=event?.currentTarget;
+    button?.setAttribute('aria-busy','true');
     message(status);
     try { await ready; await callback(event); }
     catch (error) { message(error.message || '操作失败。', true); }
-    finally { working = false; $('targetType').disabled = false; }
+    finally {
+      working=false; $('targetType').disabled=false;
+      button?.removeAttribute('aria-busy');
+      if ($('message').textContent) message($('message').textContent,$('message').dataset.error==='true');
+    }
   };
 }
 function step(n) {
-  if (!imported && n === 2) return;
+  if (!imported && n!==1) return;
+  page=n;
   for (const button of document.querySelectorAll('[data-step]')) {
-    const index = Number(button.dataset.step);
-    button.disabled = !imported && index === 2;
-    if (index === n) button.setAttribute('aria-current', 'step');
+    const index=Number(button.dataset.step);
+    button.disabled=!imported && index!==1;
+    if(index===n)button.setAttribute('aria-current','step');
     else button.removeAttribute('aria-current');
-    $('step' + index).hidden = index !== n;
+    button.dataset.done=String(index<n && imported);
+    $('step'+index).hidden=index!==n;
   }
   message('');
-  if (n === 2 && currentBundle) drawEditors(currentBundle,true);
-  if (n === 2 && !aiRunning) {
-    $('aiPanel').hidden = !aiConfig().enabled;
-    $('retryAi').hidden = !aiConfig().enabled;
-  }
-  scrollTo(0, 0);
+  if(n===2 && currentBundle)drawEditors(currentBundle,true);
+  if(n===2 && !aiRunning)updateResume(resume);
+  if(n===3){updateLayout();updateTargetAction();}
+  scrollTo(0,0);
 }
 document.querySelectorAll('[data-step],[data-go]').forEach(button => {
   button.onclick = () => { if (!working) step(Number(button.dataset.step || button.dataset.go)); };
@@ -172,8 +296,9 @@ function row(values = []) {
     tr.insertCell().append(input);
   }
   const remove = document.createElement('button');
-  remove.textContent = '移除';
-  remove.onclick = () => { editedDuringAi.add('materialsRows'); tr.remove(); syncUndo(); };
+  remove.textContent = '×';
+  remove.className='quiet'; remove.setAttribute('aria-label','移除材料');
+  remove.onclick = () => { editedDuringAi.add('materialsRows'); tr.remove(); syncUndo(); showRows(); invalidateReport(); };
   tr.insertCell().append(remove);
 }
 function showBundle(bundle, duringAi = false) {
@@ -186,28 +311,12 @@ function showBundle(bundle, duringAi = false) {
     bundle.materialsRows.forEach(row);
   }
   drawEditors(bundle,!duringAi);
-  const list = $('audit').querySelector('ul');
-  list.replaceChildren();
-  const ids=new Set(Object.values(bundle.recordBlockIds || {}).flat());
-  for (const note of bundle.auditNotes || []) {
-    const li = document.createElement('li');
-    li.textContent = note;
-    for (const id of new Set(Array.from(String(note).matchAll(/@([AODPRCF][1-9]\d*)\b/g),m=>m[1]))) {
-      if (!ids.has(id)) continue;
-      const jump=document.createElement('button');
-      jump.textContent='定位 '+id;
-      jump.onclick=()=>{
-        $('blockTools').open=true;
-        $('sectionFilter').value='';
-        $('findBlock').value='@'+id;
-        renderBlockList();
-        $('blockTools').scrollIntoView?.({block:'center'});
-      };
-      li.append(jump);
-    }
-    list.append(li);
-  }
-  $('audit').hidden = !list.children.length;
+  showRows();
+}
+function showRows() {
+  const empty=$('rows').rows.length===0;
+  $('emptyRows').hidden=!empty;
+  $('materialTable').hidden=empty;
 }
 const previewTags = new Set('p h1 h2 h3 h4 h5 h6 span b strong i em u s sub sup br ol ul li blockquote figure figcaption table caption thead tbody tfoot tr th td img pre code'.split(' '));
 function renderPreview(id, html, media = []) {
@@ -256,6 +365,9 @@ function displayDocument(result, preserveEdits = false) {
   }
   if (result.sourceId !== undefined) currentSourceId = result.sourceId;
   if (result.bundle) {
+    displayFields=result.displayFields || {};
+    displayLabels=result.displayLabels || {};
+    issues=result.issues || [];
     const {metadata, materialsRows} = result.bundle;
     serverEdits = {title:String(metadata.title ?? ''), keywords:String(metadata.keywords ?? ''),
       rows:materialsRows.map(cells => names.map((_, i) => String(cells[i] ?? '')))};
@@ -263,8 +375,9 @@ function displayDocument(result, preserveEdits = false) {
   }
   if (result.blocks) {
     blocks = result.blocks;
-    renderBlockList();
+    if ($('editor').open) renderBlockList();
   }
+  if (result.bundle) renderIssues();
   if (typeof result.canUndo === 'boolean') canUndo = result.canUndo;
   syncUndo();
   if (Array.isArray(result.history)) {
@@ -273,7 +386,7 @@ function displayDocument(result, preserveEdits = false) {
     for (const entry of result.history) {
       const bubble = document.createElement('article'), name = document.createElement('strong'), content = document.createElement('p');
       bubble.className = entry.role === 'user' ? 'bubble user' : 'bubble';
-      name.textContent = entry.role === 'user' ? '我' : '本地 AI';
+      name.textContent = entry.role === 'user' ? '我' : 'AI';
       content.textContent = entry.content;
       bubble.append(name, content);
       conversation.append(bubble);
@@ -283,47 +396,40 @@ function displayDocument(result, preserveEdits = false) {
 }
 function renderBlockList() {
   const list = $('blockList'), filter = $('findBlock').value.trim().toLowerCase().replace(/^@/,'');
-  const nav=$('sectionNavigation'), chosen=$('sectionFilter').value;
+  const chosen=$('sectionFilter').value;
+  const position=list.scrollTop;
   list.replaceChildren();
-  nav.replaceChildren();
-  const moved=sections.reduce((count,s)=>count+(blocks[s+'Blocks']||[]).filter(b=>initialSection[b.id?.[0]] && initialSection[b.id[0]]!==s).length,0);
-  $('movedCount').textContent=moved ? '有 '+moved+' 个区块移出了初始栏目，可在筛选中单独核对。' : '没有跨栏移动的区块。';
-  for (const section of sectionOrder) {
-    const group = blocks[section + 'Blocks'] || [];
-    const material=section==='materials';
-    const label=material?'材料与仪器':sectionLabels[section];
-    const count=material ? currentBundle?.materialsRows?.length || 0 : group.length;
-    if (!material) $(section + 'Count').textContent = count+' 个区块';
-    if (material || mandatory(section) || count) {
-      const jump=document.createElement('button');
-      jump.textContent=label+' · '+count;
-      jump.onclick=()=>{
-        $(section+'Card').scrollIntoView?.({block:'center',behavior:'smooth'});
-        if (!material) $(viewId(section)).focus({preventScroll:true});
-      };
-      nav.append(jump);
-    }
-    if (material || chosen && chosen!=='moved' && chosen!==section) continue;
+  const moved=sections.reduce((count,s)=>count+(blocks[s+'Blocks']||[]).filter(b=>initialSection[b.id?.[0]] && destinations[initialSection[b.id[0]]]!==destinations[s]).length,0);
+  $('movedCount').textContent=chosen==='moved' ? '共 '+moved+' 段跨栏移动' : '';
+  for(const destination of native) {
+    if(chosen && chosen!=='moved' && chosen!==destination)continue;
+    const label=sectionLabels[destination];
+    const group=sections.filter(s=>destinations[s]===destination).flatMap(s=>blocks[s+'Blocks']||[])
+      .filter(b=>displayLabels[b.id]!=='');
     for (const [i,block] of group.entries()) {
       const from=initialSection[block.id?.[0]];
-      const relocated=from && from!==section;
+      const relocated=from && destinations[from]!==destination;
       if (chosen==='moved' && !relocated) continue;
-      const preview = [block.text, block.caption, block.columns?.join(' · '), block.alt, block.mediaPath].filter(Boolean).join(' ');
+      const preview = [displayLabels[block.id]??block.text,block.caption,block.columns?.join(' · '),block.alt].filter(Boolean).join(' ');
       const cells = block.rows?.map(cells => cells.join(' · ')).join('\n') || '';
       if (/^@[AODPRCF]\d+$/i.test($('findBlock').value.trim()) ? block.id.toLowerCase()!==filter :
           !(block.id + ' ' + label+' '+preview + ' ' + cells).toLowerCase().includes(filter)) continue;
-      const li = document.createElement('li'), text = document.createElement('span');
-      text.textContent = '[' + block.id + '] '+(relocated?sectionLabels[from]+' → ':'')+label+' · ' + preview.slice(0, 120);
+      const li=document.createElement('li'),item=document.createElement('details'),summary=document.createElement('summary');
+      const meta=document.createElement('small'),text=document.createElement('span'),tools=document.createElement('div');
+      item.setAttribute('name','editing-block');
+      meta.textContent=(relocated?sectionLabels[destinations[from]]+' → ':'')+label+' · '+block.id;
+      text.textContent=preview.slice(0,140)+(preview.length>140?'…':'') || (block.kind==='figure'?'图片':'表格');
+      summary.append(meta,text);
       const select=document.createElement('select');
       select.setAttribute('aria-label',block.id+' 目标栏目');
-      for (const s of sections) if (s!==section) select.append(option(s,sectionLabels[s]));
-      select.value=section==='procedure'?'results':'procedure';
+      for (const s of native) if (s!==destination) select.append(option(s,sectionLabels[s]));
+      select.value=destination==='procedure'?'results':'procedure';
       select.disabled=aiRunning;
       const submit=extra=>run(async()=>{
         editedDuringAi.clear();
-        const result=await request('blocks/move',{revision:currentRevision,blockId:block.id,edits:currentEdits(),...extra});
+        const result=await request('blocks/move',{revision:currentRevision,blockId:block.id,nativeView:true,edits:currentEdits(),...extra});
         displayDocument(result,true); invalidateReport();
-        message('已移动 '+block.id+' 到'+sectionLabels[extra.section]+'。');
+        $('movedCount').textContent='已移动 '+block.id+'，可撤销。';
       })();
       const button=(title,action,disabled=aiRunning)=>{
         const b=document.createElement('button');
@@ -333,23 +439,29 @@ function renderBlockList() {
       };
       const move=button('移至',()=>submit({section:select.value}));
       const cite=button('引用 @'+block.id,()=>{
-        $('chatInput').value += ' @'+block.id+' '; $('chatInput').focus();
+        $('editor').close(); $('chatScope').value='all';
+        $('chatInput').value += ' @'+block.id+' '; openDialog('chatPanel','chatInput');
       },false);
       const edit=button(['heading','paragraph'].includes(block.kind)?'编辑':'改图表标题',()=>{
         editing={blockId:block.id,revision:currentRevision};
         $('blockTitle').textContent='编辑 '+label+' · '+block.id;
         $('blockError').textContent='';
-        $('blockText').value=block.text ?? block.caption ?? '';
+        $('blockText').value=displayLabels[block.id] ?? block.text ?? block.caption ?? '';
         $('blockEditor').showModal();
         $('blockText').focus();
       });
-      const up=button('上移',()=>submit({section,direction:'up'}),aiRunning||i===0);
-      const down=button('下移',()=>submit({section,direction:'down'}),aiRunning||i===group.length-1);
-      li.append(text,move,select,cite,edit,up,down);
-      if (block.kind==='heading') li.append(button('整节移动',()=>submit({section:select.value,withChildren:true})));
+      const up=button('上移',()=>submit({section:destination,direction:'up'}),aiRunning||i===0);
+      const down=button('下移',()=>submit({section:destination,direction:'down'}),aiRunning||i===group.length-1);
+      tools.append(edit,cite,up,down,select,move);
+      if (block.kind==='heading') tools.append(button('整节移动',()=>submit({section:select.value,withChildren:true})));
+      item.append(summary,tools);
+      if (filter===block.id.toLowerCase()) item.open=true;
+      li.append(item);
       list.append(li);
     }
   }
+  if (!list.children.length) $('movedCount').textContent='没有符合条件的段落。';
+  list.scrollTop=position;
 }
 $('sectionFilter').onchange=renderBlockList;
 $('cancelBlock').onclick=()=>{editing=null;$('blockEditor').close();};
@@ -360,15 +472,45 @@ $('blockForm').onsubmit=run(async()=>{
     editing=null;
     $('blockEditor').close();
     displayDocument(result); invalidateReport();
-    message('区块修改已应用，可撤销。');
+    $('movedCount').textContent='修改已应用，可撤销。';
   } catch (error) { $('blockError').textContent=error.message; }
 });
 $('findBlock').oninput = renderBlockList;
-function mode() { return document.querySelector('[name=mode]:checked').value; }
 function aiConfig() {
-  return { enabled: mode() !== 'template',
-    baseUrl: $('aiBase').value.trim(), apiKey: $('aiKey').value, model: $('aiModel').value.trim() };
+  const baseUrl=$('aiBase').value.trim();
+  const useSavedKey=Boolean(savedAddress && savedAddress===baseUrl);
+  return {enabled:true,campusOnly:true,baseUrl,model:$('aiModel').value.trim(),reasoningEffort:$('aiEffort').value || 'auto',
+    ...(useSavedKey?{useSavedKey:true}:{apiKey:$('aiKey').value.trim()})};
 }
+function requireKey() {
+  const ai=aiConfig();
+  if(!ai.baseUrl)throw new Error('请先选择校内服务地址。');
+  if(!ai.useSavedKey && !ai.apiKey) {
+    if ($('chatPanel').open) $('chatPanel').close();
+    step(1); $('aiKey').focus();
+    throw new Error('请填写校内 API Key，或选择“仅本机预览”。');
+  }
+  return ai;
+}
+$('rememberKey').onclick=run(async()=>{
+  const ai=requireKey();
+  const saved=await request('ai-key/save',{baseUrl:ai.baseUrl,apiKey:ai.apiKey,model:ai.model});
+  keyStatus(saved);
+  message('已为当前系统账号加密保存。');
+});
+$('forgetKey').onclick=run(async()=>{
+  keyStatus(await request('ai-key/clear'));
+  $('aiKey').focus();
+  message('已清除这台电脑保存的校内 Key。');
+});
+$('models').onclick=run(async()=>{
+  const ai=requireKey();
+  const {models}=await request('models',{ai});
+  if(!models?.length)throw new Error('没有读到可用模型。请检查校内 Key 和地址。');
+  const count=modelsList(models,ai.model);
+  $('aiModel').focus();
+  message('已读取 '+count+' 个模型，点击下拉框即可切换。');
+},'正在读取校内模型…');
 function currentEdits() {
   return {title:$('title').value, keywords:$('keywords').value,
     rows:[...$('rows').rows].map(tr => [...tr.querySelectorAll('input')].map(input => input.value))};
@@ -382,226 +524,242 @@ for (const [id, field] of [['title','title'], ['keywords','keywords'], ['rows','
 }
 
 function renderAiEvent(event, chat) {
-  if (event.type === 'retry_wait') {
-    const why = {RATE_LIMIT:'服务限流',UPSTREAM:'服务暂时不可用',INCOMPLETE_STREAM:'回复中断',NETWORK:'连接中断'};
-    $('aiActivity').textContent = (why[event.reason] ?? '服务暂时不可用')+'，将在 ' + Math.ceil(event.waitMs / 1000) + ' 秒后重试当前请求。';
-    $('aiSnippet').textContent='';
-    if (chat) $('chatStatus').textContent = $('aiActivity').textContent;
+  let label='';
+  if (event.type==='retry_wait') {
+    const why={RATE_LIMIT:'暂时限流',UPSTREAM:'服务繁忙',INCOMPLETE_STREAM:'回复中断',NETWORK:'连接中断'};
+    label=event.waitMs>0 ? (why[event.reason]??'服务繁忙')+'，'+Math.ceil(event.waitMs/1000)+' 秒后重试' : '正在重试';
+  } else if (event.type==='split') label='已缩小本批内容，正在继续';
+  else if (event.type==='compatibility') label=event.reason==='EFFORT'?'此接口将使用默认思考强度':'正在调整请求参数';
+  else if (event.type==='activity') label=event.phase==='thinking'?'正在思考':event.phase==='organizing'?'正在整理':'正在生成';
+  else if (event.type==='tool_fallback') label='正在核对分栏';
+  else if (event.type==='batch_start') label='正在处理';
+  if (label) {
+    const el=$(chat?'chatStatus':'aiActivity');
+    if (el.textContent!==label) el.textContent=label;
   }
-  if (event.type==='split') $('aiActivity').textContent='本批过长，已拆成更小的批次。已完成部分不重复发送。';
-  if (event.type==='compatibility') $('aiActivity').textContent='已按服务要求移除不支持的'+
-    (event.reason==='STREAM'?'流式响应':'温度')+'参数，正在重试。';
-  if (event.type === 'activity') {
-    $('aiActivity').textContent = (event.phase === 'thinking' ? '模型正在思考推理…' : '正在输出修订文本…') +
-      (Number.isFinite(event.chars) ? ' 已输出 ' + event.chars + ' 字' : '');
-    $('aiSnippet').textContent = event.phase === 'writing' ? event.preview || '' : '';
-    if (chat) $('chatStatus').textContent = $('aiActivity').textContent;
-  }
-  if (event.type === 'batch_start') {
-    $('aiActivity').textContent = '等待模型响应…';
-    $('aiSnippet').textContent = '';
-  }
-  if (event.type === 'batch_start' || event.type === 'batch_done') {
-    $('aiProgress').max = event.total || 1;
-    $('aiProgress').value = event.completed;
-    $('aiProgressLabel').textContent = '第 ' + event.batch + ' / ' + event.totalBatches + ' 批 · ' + event.section +
-      '（已完成 ' + event.completed + ' / ' + event.total + ' 段）';
-  }
-  if (event.type === 'batch_done') {
-    const list = document.createDocumentFragment();
-    for (const change of event.changes || []) {
-      const li = document.createElement('li');
-      const note = document.createElement('strong');
-      note.textContent = change.section + ' · ' + (change.status === 'updated' ? '已润色' :
-        change.status === 'kept_original' ? '已自动保护原稿（' + change.reason + '）' : '原文未改动');
-      const before = document.createElement('p');
-      before.textContent = '原稿：' + change.before;
-      li.append(note, before);
-      if (change.status === 'updated') {
-        const after = document.createElement('p');
-        after.textContent = 'AI 润色：' + change.after;
-        li.append(after);
-      }
-      list.append(li);
-    }
-    $('aiChanges').append(list);
-    displayDocument(event, true);
+  if (event.type==='batch_start'||event.type==='batch_done') {
+    $('aiProgress').max=event.total||1;
+    if(event.completed>0) $('aiProgress').value=event.completed;
+    else $('aiProgress').removeAttribute('value');
+    $('aiProgressLabel').textContent=event.totalBatches>1 ? '正在整理第 '+event.batch+' / '+event.totalBatches+' 批':'正在整理';
+    if(event.type==='batch_done')displayDocument(event,true);
   }
 }
-async function organizePreview(chat = false, retry = false, restart = false) {
-  const ai = aiConfig();
-  if (!ai.baseUrl) throw new Error('请先在导入页填写允许的 AI 服务地址。');
-  const prompt = $('chatInput').value.trim();
-  if (chat && !prompt) throw new Error('请输入问题或修改要求。');
-  const targetBlockIds = [...new Set(Array.from(prompt.matchAll(/@([AODPRCF]\d+)\b/gi), match => match[1].toUpperCase()))];
-  const body = chat ? {message:prompt, scope:$('chatScope').value, targetBlockIds, ai:{...ai,enabled:true}} :
-    {mode:mode() === 'ai' ? 'polish' : 'structure', routingOnly:mode()==='structure' && $('routingOnly').checked,
-      supplementalNotes:$('supplementalNotes').value.trim(), ai};
-  body.edits = currentEdits();
-  if (retry) body.retry = true;
+
+async function organizePreview(chat=false,retry=false,restart=false) {
+  const ai=requireKey();
+  const prompt=$('chatInput').value.trim();
+  if(chat && !prompt){$('chatStatus').textContent='请输入修改要求。';return;}
+  const targetBlockIds=[...new Set(Array.from(prompt.matchAll(/@([AODPRCF]\d+)\b/gi),m=>m[1].toUpperCase()))];
+  const body=chat?{message:prompt,scope:$('chatScope').value,targetBlockIds,ai}:
+    {mode:'structure',supplementalNotes:$('supplementalNotes').value.trim(),ai};
+  Object.assign(body,{edits:currentEdits(),revision:currentRevision,progressOnly:true});
+  if (retry) body.retry=true;
   if (retry && resume && !restart) body.resume=true;
   if (restart) body.restart=true;
-  body.revision = currentRevision;
-  aiRunning = true;
+  aiRunning=true;
+  if(!chat) progressState='';
   invalidateReport();
-  const controls = [...document.querySelectorAll('[data-go],[data-step],#extras,#preview,#publish,#retryAi,#sendChat,#undo')];
-  const previous = controls.map(control => control.disabled);
-  controls.forEach(control => { control.disabled = true; });
+  const controls=[...document.querySelectorAll('[data-go],[data-step],#openEditor,#openChat,#aiBase,#preview,#publish,#retryAi,#sendChat,#undo,#checkTarget,#continueAi,#restartAi')];
+  const previous=controls.map(el=>el.disabled);
+  controls.forEach(el=>{el.disabled=true;});
   editedDuringAi.clear();
-  $('aiPanel').hidden = false;
-  $('aiChanges').replaceChildren();
-  $('aiSnippet').textContent = '';
-  $('aiProgressLabel').textContent = chat ? '正在处理对话…' : '正在准备整理…';
-  $('aiProgress').value = 0;
-  $('retryAi').hidden = true;
-  $('restartAi').hidden = true;
-  $('stopAi').hidden = false;
-  $('stopAi').textContent = chat ? '停止对话' : body.mode === 'structure' ? '停止整理（保留整理前原稿和已完成批次）' : '停止整理（保留当前已改内容）';
-  $('stopAi').disabled = true;
-  $('stopChat').hidden = !chat;
-  $('stopChat').disabled = true;
-  renderBlockList();
-  $('chatStatus').textContent = chat ? 'AI 服务正在处理…' : '';
-  $('aiActivity').textContent = '连接 AI 服务…';
-  message('正在整理，可滚动核对下方预览。');
-  const start = Date.now();
-  const tick = () => { $('aiTime').textContent = '已耗时 ' + Math.floor((Date.now()-start)/1000) + ' 秒'; };
+  message('');
+  $('audit').hidden=true;
+  $('aiPanel').hidden=chat;
+  $('resumeRow').hidden=true;
+  $('publishProgressNote').hidden=true;
+  $('aiProgressLabel').textContent='正在整理';
+  $('aiProgress').hidden=false;
+  $('aiProgress').removeAttribute('value');
+  $('aiProgress').max=1;
+  $('retryAi').hidden=true;
+  $('stopAi').hidden=chat;
+  $('stopChat').hidden=!chat;
+  $('stopAi').disabled=$('stopChat').disabled=true;
+  $('chatStatus').textContent=chat?'正在处理…':'';
+  $('aiActivity').textContent='连接校内模型';
+  const start=Date.now();
+  let retryClock;
+  const tick=()=>{
+    const now=Date.now();
+    $('aiTime').textContent='已耗时 '+Math.floor((now-start)/1000)+' 秒';
+    if (retryClock) {
+      const waitMs=retryClock.until-now;
+      renderAiEvent({type:'retry_wait',reason:retryClock.reason,waitMs},chat);
+      if(waitMs<=0)retryClock=null;
+    }
+  };
   tick();
-  const timer = setInterval(tick, 1000);
-  const stream = new AbortController();
-  let terminal = false;
+  const timer=setInterval(tick,1000),stream=new AbortController();
+  let terminal=false;
   try {
-    const response = await fetch(chat ? '/api/ai/chat-stream' : '/api/organize-stream', {method:'POST',redirect:'error',credentials:'omit',signal:stream.signal,
+    const response=await fetch(chat?'/api/ai/chat-stream':'/api/organize-stream',{method:'POST',redirect:'error',credentials:'omit',signal:stream.signal,
       headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(body)});
-    if (!response.ok) throw new Error((await response.json()).error || '无法启动本地整理。');
-    $('stopAi').disabled = false;
-    $('stopChat').disabled = false;
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = '';
+    if (!response.ok) {
+      const problem=await response.json();
+      terminal=response.status!==409;
+      throw new Error(problem.error || '无法开始 AI 整理。');
+    }
+    $('stopAi').disabled=$('stopChat').disabled=false;
+    const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer='';
     for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      buffer += chunk.value;
-      let newline;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const event = JSON.parse(buffer.slice(0, newline));
-        buffer = buffer.slice(newline + 1);
+      const chunk=await reader.read();
+      if(chunk.done)break;
+      buffer+=chunk.value;
+      let end;
+      while((end=buffer.indexOf('\n'))>=0) {
+        const event=JSON.parse(buffer.slice(0,end));
+        buffer=buffer.slice(end+1);
         updateLogStats(event.logSummary);
-        if (event.type === 'error') { displayDocument(event, true); terminal = true; throw new Error(event.message); }
-        if (event.type === 'cancelled' || event.type === 'done') {
-          displayDocument(event, true);
-          terminal = true;
-          const label = event.type === 'cancelled' ?
-            (chat ? '已停止对话，未应用本次修改。' : resume ? '已停止，已完成的批次已保留，可继续整理。' :
-              body.mode === 'structure' ? '已停止整理，已保留整理前原稿。' : '已停止，已完成批次的修改已保留。') :
-            chat ? '本地 AI 已回复，已应用 ' + (event.appliedCount ?? 0) + ' 项修改。' :
-            event.summary ? '整理完成。已修改 ' + event.summary.updated + ' 段，自动保护 ' + event.summary.kept_original + ' 段。' :
-            event.warnings?.length ? '整理完成，有 '+event.warnings.length+' 条核对提示。请复核栏目和原文。' :
-            '整理完成，请核对栏目、图表和分类说明。';
-          if (chat && event.type === 'done' && $('chatInput').value.trim() === prompt) $('chatInput').value = '';
-          if (chat) $('chatStatus').textContent = label;
-          if (event.type === 'done') {
-            $('aiProgress').value = $('aiProgress').max;
-            $('aiProgressLabel').textContent = label;
-          }
-          $('aiActivity').textContent = label;
-          $('aiSnippet').textContent = '';
-          message(label);
-        } else renderAiEvent(event, chat);
+        retryClock=event.type==='retry_wait' && event.waitMs>0 ? {until:Date.now()+event.waitMs,reason:event.reason} : null;
+        if(!['error','cancelled','done'].includes(event.type)){renderAiEvent(event,chat);continue;}
+        displayDocument(event,true);
+        terminal=true;
+        if(event.type==='error') throw new Error(event.message);
+        if(event.type==='cancelled') {
+          if(chat)$('chatStatus').textContent='对话已停止。';
+          else progressState=resume?'整理已暂停':'已停止整理';
+        } else if(chat) {
+          if($('chatInput').value.trim()===prompt)$('chatInput').value='';
+          $('chatStatus').textContent=event.appliedCount?'已应用到预览，可撤销。':'';
+          if(event.appliedCount)progressState='';
+        } else {
+          progressState='';
+          resume=null;
+          if(!issues.length)message('整理完成。');
+        }
       }
     }
-    if (!terminal) throw new Error('整理连接已中断，请核对最新预览。');
-  } catch (error) {
-    if (!terminal) {
+    if(!terminal)throw new Error('整理连接中断。');
+  } catch(error) {
+    let why=error.message || '整理失败。';
+    if(!terminal) {
       stream.abort();
-      previewSynchronized = false;
-      try { await refreshWorkbench(true); }
-      catch {
-        const message = '最新预览同步失败。请刷新工作台或重新导入后再上传。';
-        $('aiActivity').textContent = message;
-        if (chat) $('chatStatus').textContent = message;
-        throw new Error(message);
-      }
+      previewSynchronized=false;
+      try {await refreshWorkbench(true);}
+      catch {why='无法同步最新预览。请刷新工作台后再保存。';}
     }
-    if (chat) $('chatStatus').textContent = error.message;
-    $('aiActivity').textContent = error.message;
-    throw error;
+    if(chat)$('chatStatus').textContent=why;
+    else progressState=why;
   } finally {
     stream.abort();
-    aiRunning = false;
-    clearInterval(timer); tick();
-    controls.forEach((control,i) => { control.disabled = previous[i]; });
-    $('publish').disabled = !imported || !previewSynchronized;
-    $('stopAi').hidden = true;
-    $('stopChat').hidden = true;
-    syncUndo();
-    $('retryAi').hidden = !aiConfig().enabled;
-    updateResume(resume);
-    renderBlockList();
+    clearInterval(timer);
+    aiRunning=false;
+    controls.forEach((el,i)=>{el.disabled=previous[i];});
+    $('stopAi').hidden=$('stopChat').hidden=true;
+    syncUndo();updateResume(resume);renderIssues();invalidateReport();
+    if ($('editor').open)renderBlockList();
   }
 }
-$('retryAi').onclick = run(() => organizePreview(false,true));
-$('restartAi').onclick = run(() => organizePreview(false,true,true));
-$('sendChat').onclick = run(() => organizePreview(true));
-$('askClassify').onclick = () => { $('chatInput').value = '请检查各栏归类，特别核对目的、设计、实际步骤、实测结果与结论。说明建议移动的区块编号及理由，不要修改原稿。 ' + $('chatInput').value; $('chatInput').focus(); };
-$('askTable').onclick = () => { $('chatInput').value = '请把引用区块中的结构化清单整理为三线表。 ' + $('chatInput').value; $('chatInput').focus(); };
-$('stopChat').onclick = $('stopAi').onclick = async () => {
-  $('stopAi').disabled = true;
-  $('stopChat').disabled = true;
-  try { await request('organize/cancel'); }
-  catch (error) { message(error.message, true); $('stopAi').disabled = $('stopChat').disabled = false; }
+$('retryAi').onclick=run(()=>organizePreview(false,true));
+$('continueAi').onclick=run(()=>organizePreview(false,true));
+$('restartAi').onclick=run(()=>organizePreview(false,true,true));
+$('sendChat').onclick=run(()=>organizePreview(true));
+$('stopChat').onclick=$('stopAi').onclick=async()=>{
+  $('stopAi').disabled=$('stopChat').disabled=true;
+  try {await request('organize/cancel');}
+  catch(error){message(error.message,true);$('stopAi').disabled=$('stopChat').disabled=false;}
 };
-document.querySelectorAll('[name=mode]').forEach(input => { input.onchange = () => {
-  $('aiOptions').hidden = !aiConfig().enabled;
-  $('routingOnlyLabel').hidden=mode()!=='structure';
-}; });
-$('models').onclick = run(async () => {
-  const { models } = await request('models', { ai: aiConfig() });
-  $('modelList').replaceChildren(...models.map(id => new Option(id, id)));
-  if (!$('aiModel').value && models.length) $('aiModel').value = ['deepseek-v4-flash','glm-5.3-flash'].find(m=>models.includes(m)) || models[0];
-  message('可选模型 ' + models.length + ' 个。');
-}, '正在读取 AI 模型列表…');
-async function importSource(useText) {
-  const file = $('docx').files?.[0];
-  const text = $('rawNotes').value;
-  if (useText && !text.trim()) throw new Error('请先输入实验流水账。');
-  if (!useText && !file && !text.trim()) throw new Error('请先选择文件或输入实验流水账。');
-  const fromFile = !useText && file;
-  const result = fromFile ? await request('import', null, file) : await request('import-text', {text});
-  $('sectionFilter').value = $('findBlock').value = $('chatInput').value = $('chatStatus').textContent = '';
+
+function sourceMode(paste) {
+  textMode=paste;
+  $('fileTab').setAttribute('aria-pressed',String(!paste));
+  $('textTab').setAttribute('aria-pressed',String(paste));
+  $('filePane').hidden=paste;
+  $('textPane').hidden=!paste;
+  if (paste) $('rawNotes').focus();
+}
+$('fileTab').onclick=()=>sourceMode(false);
+$('textTab').onclick=()=>sourceMode(true);
+function clearFile() {
+  selectedFile=null;
+  $('docx').value='';
+  $('dropArea').dataset.picked='false';
+  $('dropText').textContent='把记录拖到这里，或选择文件';
+  $('dropHint').textContent='Word、PDF、TXT 或 Markdown · 最大 256 MB';
+}
+function chooseFile(file) {
+  if(!file)return;
+  if (!/\.(?:docx|md|txt|pdf)$/i.test(file.name) || file.size>256*1024*1024) {
+    clearFile();
+    message('请选择不超过 256 MB 的 Word、PDF、TXT 或 Markdown 文件。',true);
+    return;
+  }
+  selectedFile=file;
+  $('dropArea').dataset.picked='true';
+  $('dropText').textContent=file.name;
+  $('dropHint').textContent=(file.size<1048576?Math.max(1,Math.round(file.size/1024))+' KB':(file.size/1048576).toFixed(1)+' MB')+' · 点击重新选择';
+  message('');
+}
+$('docx').onchange=()=>chooseFile($('docx').files?.[0]);
+for (const type of ['dragenter','dragover','dragleave','drop']) $('dropArea').addEventListener(type,e=>{
+  e.preventDefault();
+  $('dropArea').dataset.dragging=String(type==='dragenter'||type==='dragover');
+  if(type==='drop'){
+    if(e.dataTransfer.files.length!==1){clearFile();message('一次请选择一份记录。',true);return;}
+    chooseFile(e.dataTransfer.files[0]);
+  }
+});
+async function importSource(local=false) {
+  const file=textMode?null:selectedFile;
+  const text=$('rawNotes').value;
+  if (textMode?!text.trim():!file) {
+    if(textMode) $('rawNotes').focus();
+    else $('docx').focus();
+    throw new Error(textMode?'请先粘贴实验记录。':'请先选择实验记录。');
+  }
+  if(!local)requireKey();
+  const result=file?await request('import',null,file):await request('import-text',{text});
+  $('sectionFilter').value=$('findBlock').value=$('chatInput').value=$('chatStatus').textContent='';
+  $('audit').open=false;
+  progressState='';
   updateResume(null);
-  $('compactSections').checked=false;
-  canUndo = false;
-  blocks = {procedureBlocks:[],resultsBlocks:[]};
-  currentBundle = currentRevision = currentSourceId = undefined;
-  previewSynchronized = true;
-  imported = true;
-  document.querySelector('[data-go="2"]').disabled = false;
-  fileIds = [];
+  canUndo=false;
+  blocks={procedureBlocks:[],resultsBlocks:[]};
+  currentBundle=currentRevision=currentSourceId=undefined;
+  previewSynchronized=true;imported=true;
+  document.querySelector('[data-go="2"]').disabled=false;
+  fileIds=[];
   $('files').replaceChildren();
-  $('attachWord').checked = false;
-  $('allowDuplicateAttachments').checked = false;
-  $('report').hidden = true;
-  $('publish').disabled = false;
-  $('filename').textContent = result.name || (fromFile ? file.name : '实验流水账.txt');
+  $('attachWord').checked=false;
+  invalidateReport();
+  $('publish').disabled=false;
+  $('filename').textContent=result.name || file?.name || '实验记录.txt';
+  $('expNum').value='';
   resetTargets();
   step(2);
   displayDocument({history:[],...result});
-  const ai = aiConfig();
-  $('aiPanel').hidden = !ai.enabled;
-  if (ai.enabled && ai.baseUrl) {
-    await organizePreview();
-    return;
-  }
-  message(ai.enabled ? '已生成离线预览。填写允许的 AI 地址后可运行智能整理。' : '预览已生成。');
+  if(!local)await organizePreview();
 }
-$('importText').onclick = run(() => importSource(true), '正在本机导入流水账…');
-$('preview').onclick = run(() => importSource(false), '正在本机解析记录…');
+$('preview').onclick=run(()=>importSource(false),'正在导入记录…');
+$('localPreview').onclick=run(()=>importSource(true),'正在本机解析记录…');
+$('backToReview').onclick=()=>step(2);
+$('nextRecord').onclick=run(async()=>{
+  await request('workbench/reset',{sourceId:currentSourceId,revision:currentRevision});
+  imported=canUndo=false;
+  clearFile();
+  for(const id of ['rawNotes','supplementalNotes','templateFile','expNum','extras','title','keywords','chatInput','findBlock','blockText'])$(id).value='';
+  for(const id of ['document','abstractDocument','resultsDocument','rows','files','conversation','blockList','sectionNavigation'])$(id).replaceChildren();
+  for(const id of ['filename','saveTitle','reportLine','chatStatus'])$(id).textContent='';
+  $('report').querySelector('dl').replaceChildren();
+  $('targetPreview').querySelector('dl').replaceChildren();
+  $('attachWord').checked=false;
+  $('targetType').value='number';
+  $('extrasPanel').open=false;
+  $('chatScope').value='all';
+  document.querySelector('[data-go="2"]').disabled=true;
+  fileIds=[];issues=[];blocks={};rendered={};displayFields={};displayLabels={};progressState='';
+  currentBundle=currentRevision=currentSourceId=serverEdits=editing=undefined;
+  updateResume(null);renderIssues();displayTemplate(null);invalidateReport();
+  resetTargets();sourceMode(false);step(1);
+});
 $('undo').onclick = run(async () => {
   const result = await request('bundle/undo', {revision:currentRevision, edits:currentEdits()});
   displayDocument(result); invalidateReport(); message('已撤销上一步修改。');
 });
-$('addRow').onclick = () => { editedDuringAi.add('materialsRows'); row(); syncUndo(); };
+$('addRow').onclick=()=>{editedDuringAi.add('materialsRows'); row(); showRows(); syncUndo(); invalidateReport(); $('rows').rows[$('rows').rows.length-1].querySelector('input').focus();};
 function displayTemplate(template) {
   $('templateStatus').textContent = template?.name
     ? template.name + ' · 已识别 ' + template.headingCount + ' 个标题，' + template.tableCount + ' 张表格。' : '';
@@ -614,42 +772,50 @@ $('templateFile').onchange = run(async () => {
   finally { $('templateFile').value = ''; }
 }, '正在提取参考模板骨架…');
 $('clearTemplate').onclick = run(async () => { await request('template/clear'); displayTemplate(null); });
-let allowlistLoaded = false;
-function displayAllowlist(result) {
-  $('aiAllowlist').value = (result.allowedBaseUrls || []).join('\n');
-  $('aiAllowlist').disabled = $('saveAllowlist').disabled = false;
-  $('allowlistStatus').textContent = result.custom ? '当前使用自定义白名单。' : '当前使用默认白名单（含复旦 CFFF）。';
-  const options = ['http://127.0.0.1:8000/v1', ...(result.allowedBaseUrls || [])];
-  $('aiBaseList').replaceChildren(...[...new Set(options)].map(url => {
-    const option = document.createElement('option');
-    option.value = url;
-    return option;
-  }));
-  allowlistLoaded = true;
+let rulesLoaded;
+function selectRules() {
+  const target=$('ruleView').value || 'agent';
+  $('agentRules').hidden=target!=='agent';
+  $('skillRules').hidden=target!=='skill';
+  $('toolList').hidden=target!=='tools';
+  $('ruleOptions').hidden=target==='tools';
+  const customized=target==='agent'?rulesLoaded?.custom:rulesLoaded?.customSkill;
+  $('rulesStatus').textContent=target==='tools'?'工具只处理本批文稿，无法登录或提交到鹰谷。':
+    customized?'当前使用自定义规则。':'当前使用内置规则。';
 }
-$('allowlistPanel').ontoggle = async () => {
-  if (!$('allowlistPanel').open || allowlistLoaded) return;
-  try { await ready; displayAllowlist(await request('ai-allowlist', null, null, 'GET')); }
-  catch (error) { $('allowlistStatus').textContent = error.message; }
-};
-$('saveAllowlist').onclick = run(async () => displayAllowlist(
-  await request('ai-allowlist', {text:$('aiAllowlist').value, saveLocal:$('saveAllowlistLocal').checked})));
-$('resetAllowlist').onclick = run(async () => displayAllowlist(
-  await request('ai-allowlist', {reset:true, saveLocal:$('saveAllowlistLocal').checked})));
-let rulesLoaded = false;
-function displayRules(result) {
-  $('agentRules').value = result.rules;
-  $('agentRules').disabled = $('saveRules').disabled = false;
-  $('rulesStatus').textContent = result.custom ? '当前使用自定义规则。' : '当前使用内置规则。';
-  rulesLoaded = true;
+$('ruleView').onchange=selectRules;
+function displayRules(result,target) {
+  if(!target || target==='agent')$('agentRules').value=result.rules;
+  if(!target || target==='skill')$('skillRules').value=result.skill || '';
+  $('agentRules').disabled=$('skillRules').disabled=$('saveRules').disabled=false;
+  $('toolList').replaceChildren(...(result.tools || []).map(tool=>{
+    const details=document.createElement('details'),name=document.createElement('summary'),
+      help=document.createElement('p'),schema=document.createElement('pre');
+    const labels={place_record:'生成分栏预览',inspect_table:'查阅表格原文',check_layout:'核对段落编号'};
+    name.textContent=labels[tool.function.name] || tool.function.name;
+    help.textContent=tool.function.description;
+    schema.textContent=tool.function.name+'\n'+JSON.stringify(tool.function.parameters,null,2);
+    details.append(name,help,schema);
+    return details;
+  }));
+  rulesLoaded=result;
+  selectRules();
 }
 $('rulesPanel').ontoggle = async () => {
   if (!$('rulesPanel').open || rulesLoaded) return;
   try { await ready; displayRules(await request('agent-rules', null, null, 'GET')); }
   catch (error) { $('rulesStatus').textContent = error.message; }
 };
-$('saveRules').onclick = run(async () => displayRules(await request('agent-rules', {rules:$('agentRules').value, saveLocal:$('saveRulesLocal').checked})));
-$('resetRules').onclick = run(async () => displayRules(await request('agent-rules', {reset:true, saveLocal:$('saveRulesLocal').checked})));
+async function changeRules(reset) {
+  const target=$('ruleView').value || 'agent';
+  if(!['agent','skill'].includes(target))return;
+  const body={...(target==='skill'?{target}:{}),saveLocal:$('saveRulesLocal').checked};
+  if(reset)body.reset=true;
+  else body.rules=$(target+'Rules').value;
+  displayRules(await request('agent-rules',body),target);
+}
+$('saveRules').onclick=run(()=>changeRules(false));
+$('resetRules').onclick=run(()=>changeRules(true));
 function addAttachment(entry) {
   fileIds.push(entry.id);
   const li = document.createElement('li'), label = document.createElement('span'), remove = document.createElement('button');
@@ -680,7 +846,11 @@ function connectionInput() {
   if (auth.account || auth.password) return {credentials:auth};
   return testedConnection ? {useTestedSession:true} : {};
 }
-function credentialStatus(saved) { $('credState').textContent = saved ? '已保存本机凭据' : '尚未保存凭据'; }
+function credentialStatus(saved) {
+  $('credState').textContent=saved?'已记住':'';
+  $('clearCred').hidden=!saved;
+  $('accountPanel').open=!saved;
+}
 $('saveCred').onclick = run(async () => {
   if ($('cookieHeader').value.trim()) throw new Error('保存账号密码前，请先清空备用 Cookie 输入框。');
   credentialStatus((await request('credentials/save', entered())).saved);
@@ -696,59 +866,72 @@ $('clearCred').onclick = run(async () => {
   resetTargets();
   message('已清除本机凭据。');
 });
+function updateTargetAction() {
+  const type=$('targetType').value || 'number';
+  const selecting=type!=='number' && $('targetLabel').hidden;
+  $('publish').textContent=selecting ? (type==='draft'?'读取草稿':'读取记录本') : type==='new'?'新建并保存':'保存草稿';
+  $('checkTarget').hidden=type==='new' || selecting || !imported;
+  $('checkTarget').disabled=!imported || !previewSynchronized || aiRunning;
+  $('overwriteNote').hidden=type==='new';
+  $('publish').disabled=!imported || !previewSynchronized || aiRunning || !$('report').hidden;
+}
 function resetTargets() {
   $('targetList').replaceChildren();
   $('targetPreview').hidden=true;
-  $('checkTarget').hidden=$('keepMetadataLabel').hidden=$('targetType').value==='new';
-  $('targetLabel').hidden = true;
-  $('numberLabel').hidden = $('targetType').value !== 'number';
-  $('targetHint').hidden = !$('numberLabel').hidden;
+  $('targetLabel').hidden=true;
+  $('numberLabel').hidden=($('targetType').value || 'number')!=='number';
+  $('targetHint').hidden=!$('numberLabel').hidden;
+  updateTargetAction();
 }
-$('targetType').onchange = resetTargets;
-$('cookieHeader').oninput = $('account').oninput = $('password').oninput = () => { testedConnection = false; resetTargets(); };
-$('testAuth').onclick = run(async () => {
+$('targetType').onchange=()=>{invalidateReport();resetTargets();};
+$('cookieHeader').oninput=$('account').oninput=$('password').oninput=()=>{testedConnection=false;resetTargets();};
+$('testAuth').onclick=run(async()=>{
   resetTargets();
-  handle(await request('auth/test', connectionInput()));
-}, '正在测试登录并读取目标数量…');
+  handle(await request('auth/test',connectionInput()));
+},'正在测试登录…');
 function showTargetPreview(report) {
-  const labels={...sectionLabels,materials:'材料与仪器',attachments:'附件',title:'标题',keywords:'关键词'};
-  const list=keys=>keys.map(k=>labels[k]).join('、') || '无';
-  const data=[
-    ['目标页',report.tabName || 'ID '+report.expId],
-    ['将新增',list(report.add)],['正文或材料有变化',list(report.changed)],
-    ['将清空',list(report.clear)],['标题与关键词有变化',list(report.metadata)],
-    ['保留的原栏目',list(report.preservedSections)],
-    ['待上传',report.imagesToUpload+' 张图片，'+report.attachmentsToUpload+' 个附件，跳过同名附件 '+report.attachmentsSkipped+' 个'],
-  ];
+  const labels={...sectionLabels,purpose:'旧版目的',design:'旧版设计',conclusion:'旧版结论',references:'旧版文献',
+    materials:'材料与仪器',attachments:'上传文件',title:'标题',keywords:'关键词'};
+  const data=[['目标页',report.tabName || 'ID '+report.expId]];
+  for(const [label,keys] of [['新增',report.add],['更新',[...(report.changed||[]).filter(k=>!report.clear?.includes(k)),...(report.metadata||[])]],
+    ['清空',report.clear],['统一栏名',report.renamed]])if(keys?.length)data.push([label,keys.map(k=>labels[k]||k).join('、')]);
+  if(report.imagesToUpload || report.attachmentsToUpload)data.push(['上传',report.imagesToUpload+' 张图片，'+report.attachmentsToUpload+' 个附件']);
+  if(report.attachmentsSkipped)data.push(['同名附件','已跳过 '+report.attachmentsSkipped+' 个']);
+  if(data.length===1)data.push(['内容','一致，无需再次保存']);
   renderReport('targetPreview',data);
-  message(report.clear.length ? '注意，保存会清空部分栏目。请核对后再操作。' : '只读核对完成，尚未修改草稿。',!!report.clear.length);
+  message('');
 }
 function showReport(report) {
-  const r = report.readback;
-  const data = [
-    ['目标实验页', [report.tabName, report.expId && 'ID ' + report.expId].filter(Boolean).join(' · ')],
-    ['保存回执', report.unchanged ? '原页内容一致，已跳过保存。' :
-      report.receiptRecovered ? '会话重连后已通过完整回读确认' :
-      report.receiptConfirmed || report.saved === true ? '已确认' :
-        (report.receiptHttpStatus?'鹰谷返回 HTTP '+report.receiptHttpStatus+'，':'')+
-        '服务端未返回标准回执，已通过完整回读确认内容一致。无法确认本次保存是否生效，请勿重复上传。'],
-    ['标题与关键词', '与待存内容一致'], ['材料表', r.materialRows + ' 行，六列逐格核对通过'],
-    ['模块', '顺序与标识已核对，本次新增 ' + report.modulesAdded + ' 个'],
-    ['三线表与配图', r.tables + ' 张表，' + r.images + ' 处图片引用，本次上传 ' + report.imagesUploaded + ' 张'],
-    ['附件', '回读 ' + r.attachments + ' 个，本次上传 ' + report.attachmentsUploaded + ' 个' +
-      (report.attachmentsSkipped?.length ? '；已跳过同名文件：' + report.attachmentsSkipped.join('、') : '')],
+  const r=report.readback;
+  const target=$('targetType').value==='number' && $('expNum').value.trim() || report.tabName || '';
+  $('report').dataset.caution=String(report.saved===null);
+  $('reportTitle').textContent=report.unchanged?'原页已一致，未重复保存':report.saved===null?'内容已核对，回执未确认':'已保存到鹰谷草稿';
+  $('reportLine').textContent=report.saved===null?
+    (report.receiptHttpStatus?'鹰谷返回 HTTP '+report.receiptHttpStatus+'。':'')+'回读与预览一致，请先查看鹰谷页面，避免重复上传。':
+    [target,r.materialRows>0 && r.materialRows+' 项材料',r.tables>0 && r.tables+' 张正文表格',
+      r.images>0 && r.images+' 处配图',report.attachmentsUploaded>0 && '新增 '+report.attachmentsUploaded+' 个附件',
+      report.attachmentsSkipped?.length && '跳过 '+report.attachmentsSkipped.length+' 个同名附件'].filter(Boolean).join(' · ');
+  const data=[
+    ['目标实验页',[target,report.expId&&'ID '+report.expId].filter(Boolean).join(' · ')],
+    ['保存回执',report.unchanged?'内容未变，未发送保存请求。':report.receiptRecovered?'会话重连后已通过完整回读确认':
+      report.receiptConfirmed||report.saved===true?'已确认':'服务端未返回标准回执，已通过完整回读确认内容一致。'],
+    ['标题与关键词','与预览一致'],['材料与仪器',r.materialRows+' 行，六列已核对'],
+    ['模块','核对了顺序与标识，新增 '+report.modulesAdded+' 个'],
+    ['图片','上传 '+report.imagesUploaded+' 张'],
+    ['附件','共 '+r.attachments+' 个，本次上传 '+report.attachmentsUploaded+' 个'+(report.attachmentsSkipped?.length?'，已跳过同名文件 '+report.attachmentsSkipped.join('、'):'')]
   ];
-  for (const key of sections) {
-    const m = r.editors[key];
-    if (!m) continue;
-    const label = key==='procedure' ? '步骤正文' : key==='results' ? '结果正文' : sectionLabels[key];
-    data.push([label, m.tables + ' 张表，' + m.images + ' 处配图，' + m.mergedCells + ' 个合并单元格。已核对 ' +
-      m.thickBorders + ' 处粗边线、' + m.thinBorders + ' 处细边线、' + m.fontSpans + ' 处字体标注，以及正文和链接。']);
+  for(const key of native) {
+    const m=r.editors[key];
+    if(m)data.push([sectionLabels[key],m.tables+' 张表，'+m.images+' 处配图，已核对正文和链接。']);
   }
-  if (report.preservedSections?.length) data.push(['保留的原栏目',report.preservedSections.map(s=>sectionLabels[s]).join('、')]);
-  if (r.uploadedFiles?.length) data.push(['回读文件清单', r.uploadedFiles.map(f => f.fileName + '（ID ' + f.fileId + '）').join('、')]);
+  if (r.uploadedFiles?.length)data.push(['文件列表',r.uploadedFiles.map(f=>f.fileName).join('、')]);
+  $('report').querySelector('details').open=false;
+  $('saveHeading').textContent='保存结果';
+  $('saveSheet').hidden=true;
   renderReport('report',data);
-  $('publish').disabled = true;
+  scrollTo(0,0);
+  $('publish').disabled=true;
+  message('');
 }
 function renderReport(id,data) {
   const dl = $(id).querySelector('dl');
@@ -775,25 +958,29 @@ function handle(result) {
   if (result.connected) {
     testedConnection = true;
     $('account').value = $('password').value = $('cookieHeader').value = '';
+    $('credState').textContent='已连接'; $('accountPanel').open=false;
     message('鹰谷连接成功。可访问 ' + result.bookCount + ' 个记录本，本页草稿 ' + result.draftCount + ' 项。');
     return;
   }
   $('account').value = $('password').value = $('cookieHeader').value = '';
   testedConnection = result.selectTarget || result.published || result.unchanged || result.previewOnly;
+  if (testedConnection) { $('credState').textContent='已连接'; $('accountPanel').open=false; }
   if (result.selectTarget) {
     const draft = $('targetType').value === 'draft';
     $('targetCaption').textContent = draft ? '我的草稿' : '新页所属记录本';
     const list = draft ? result.drafts.map(e => [e.expId, [e.expNum, e.title, e.status].filter(Boolean).join(' · ')]) : result.books.map(e => [e.bookId, e.name]);
-    $('targetList').replaceChildren(new Option('请选择…', ''), ...list.map(([id, label]) => new Option(label || id, id)));
-    $('targetLabel').hidden = false;
-    message(list.length ? (draft?'选定草稿后，可先只读核对目标，或直接上传。':'选定记录本后，再次点击“立即登录并上传”。') : '当前账号没有可选目标。');
+    $('targetList').replaceChildren(option('',draft?'请选择草稿':'请选择记录本'),...list.map(([id,label])=>option(id,label||id)));
+    $('targetList').value='';
+    $('targetLabel').hidden=false;
+    $('targetHint').hidden=true;
+    updateTargetAction();
+    $('targetList').focus();
+    message(list.length?'':'当前账号没有可选目标。',!list.length);
   } else if (result.previewOnly) {
     showTargetPreview(result.report);
   } else if (result.published || result.unchanged) {
     resetTargets();
     showReport(result.report);
-    message(result.unchanged?'内容已一致，未发送保存请求。':
-      result.report.saved===null?'回读内容一致，保存回执未确认。请勿重复上传。':'回读核验完成。',result.report.saved===null);
   }
 }
 async function sendToTarget(previewOnly) {
@@ -803,9 +990,7 @@ async function sendToTarget(previewOnly) {
   if (!$('targetLabel').hidden && !$('targetList').value) throw new Error('请先选择目标。');
   const value = type === 'number' ? $('expNum').value : $('targetList').value;
   try { handle(await request(previewOnly?'preview-target':'publish', { ...currentEdits(), revision:currentRevision,
-    allowDuplicateAttachmentNames: $('allowDuplicateAttachments').checked,
-    keepTargetMetadata:type!=='new' && $('keepMetadata').checked,
-    compactSections:$('compactSections').checked,reuseExistingImages:$('reuseImages').checked,
+    reuseExistingImages:true,
     attachSource: $('attachWord').checked, attachmentIds: fileIds, target: { type, value },
     ...connectionInput() })); }
   catch (error) { resetTargets(); throw error; }
@@ -815,7 +1000,9 @@ $('publish').onclick=run(()=>sendToTarget(false),'正在连接鹰谷，请等待
 function invalidateReport() {
   $('targetPreview').hidden = true;
   $('report').hidden = true;
-  $('publish').disabled = aiRunning || !imported || !previewSynchronized;
+  $('saveSheet').hidden=false;
+  $('saveHeading').textContent='保存到鹰谷';
+  updateTargetAction();
 }
 for (const id of ['step2', 'step3']) $(id).addEventListener('input', invalidateReport);
 $('step2').addEventListener('click', event => {
@@ -829,7 +1016,7 @@ async function refreshWorkbench(preserveEdits = false) {
   if (!state.current) throw new Error('无法同步当前文档，请重新导入后核对预览。');
   const sameSource = currentSourceId !== undefined && currentSourceId === state.sourceId;
   if (!sameSource) {
-    $('attachWord').checked = $('allowDuplicateAttachments').checked = false;
+    $('attachWord').checked=false;
     $('chatInput').value = $('findBlock').value = '';
     resetTargets();
   }
@@ -843,11 +1030,21 @@ async function refreshWorkbench(preserveEdits = false) {
   previewSynchronized = true;
 }
 async function initialize() {
-  try { credentialStatus((await request('credentials/status')).saved); } catch { credentialStatus(false); }
+  resetTargets();
+  try {credentialStatus((await request('credentials/status')).saved);} catch {credentialStatus(false);}
+  try {keyStatus(await request('ai-key/status'),true);} catch (error){message(error.message,true);}
   try {
-    const state = await request('workbench', null, null, 'GET');
+    const state=await request('workbench',null,null,'GET',{'X-Wait-For-AI':'1'});
     displayTemplate(state.template);
     if (state.current) {
+      const preferences=state.resume?.preferences;
+      if(preferences) {
+        $('aiBase').value=preferences.baseUrl;
+        modelsList(['deepseek-v4-flash','glm-5.3-flash',preferences.model],preferences.model);
+        updateEffort(preferences.reasoningEffort);
+        $('supplementalNotes').value=preferences.supplementalNotes || '';
+        showServiceHint();
+      }
       imported = true;
       $('filename').textContent = state.name;
       step(2);

@@ -24,8 +24,8 @@ const redacted = '[REDACTED]';
 const homePath = /(?:\b[A-Z]:[\\/]Users[\\/]|\/(?:Users|home)\/)[^\\/\s]+/i;
 const levels = new Set(['info','warn','error']);
 const routes = new Set([
-  ...('workbench logs import import-text template template/clear attachment attachment/remove agent-rules ai-allowlist ' +
-      'credentials/status credentials/save credentials/clear models organize organize-stream organize/cancel ' +
+  ...('workbench workbench/reset logs import import-text template template/clear attachment attachment/remove agent-rules ai-allowlist ' +
+      'credentials/status credentials/save credentials/clear ai-key/status ai-key/save ai-key/clear models organize organize-stream organize/cancel ' +
       'ai/chat-stream publish preview-target blocks/move blocks/edit bundle/undo auth/test mfa mfa/resend').split(' ').map(s => '/api/'+s),
   ...('unknown site/is-login experiment/view-exp experiment/reload-module experiment/add-module ' +
       'experiment/save-module experiment/save-experiment upload/ue-editor-img-upload upload/upload-file ' +
@@ -34,7 +34,7 @@ const routes = new Set([
 ]);
 const extensions = new Set('other .docx .doc .pdf .txt .md .png .jpg .jpeg .gif .bmp .tif .tiff .webp .svg .csv .tsv .xlsx .xls .pptx .zip .json'.split(' '));
 const operations = new Set(['models','polish','structure','chat']);
-const aiReasons = new Set(['QUOTA','RATE_LIMIT','CONTEXT_LIMIT','TEMPERATURE','STREAM','FILTERED','BAD_REQUEST',
+const aiReasons = new Set(['QUOTA','RATE_LIMIT','CONTEXT_LIMIT','TEMPERATURE','STREAM','EFFORT','TOOLS','FILTERED','BAD_REQUEST',
   'OUTPUT_LIMIT','AUTH','INVALID_MODEL','UPSTREAM','INCOMPLETE_STREAM','NETWORK','TIMEOUT','INFERENCE',
   'INVALID_STRUCTURE','EMPTY_BODY','AI_ERROR']);
 export const logResponseFields = Object.freeze('status code success ok error state result message msg data exp_id experiment_id expId exp_version'.split(' '));

@@ -10,17 +10,27 @@ import { prepareAttachments, resolveExperiment, uploadAttachment } from './ineln
 import { checkDraftAcknowledgement, comparisonBase, comparisonEvidence, completeBaseControls, createInElnClient, decodeTempData, DraftSaveUnconfirmedError, hiddenControlsMatch, isObject, MAX_UPLOADED_IMAGE_URL_BYTES, parseExperimentViewResponse, preflightTempData, recordId, safeImageUrl } from './ineln-protocol.mjs';
 import { associationFields, extractReloadEditorHtml, htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
 import { emitLog } from './runtime-logger.mjs';
-import { bySection, compactBundle, isEditorType, optionalSections, sectionOfEditor, sections, sectionSpecs } from './record-sections.mjs';
+import { bySection, compactBundle, dailyBundle, isEditorType, legacyTextRoles, materialColumns, optionalSections, sectionOfEditor, sections, sectionSpecs } from './record-sections.mjs';
 
-const materialTarget = {role:'materials', componentId:13, type:'define_data', name:'Materials & Instruments'};
+const materialTarget = {role:'materials', componentId:13, type:'define_data', name:'材料与仪器'};
 const targets = [
   ...sectionSpecs.flatMap(spec=>[...(spec.role==='procedure' ? [materialTarget] : []), {...spec,type:'editor_data'}]),
-  { role: 'attachments', componentId: 7, type: 'upload_file_data', name: 'Upload File' },
+  { role: 'attachments', componentId: 7, type: 'upload_file_data', name: '上传文件' },
 ];
 const editorRoles = roles => sections.filter(s=>roles.has(s));
 const mediaReferences = media => sections.flatMap(s=>media[s]);
 const hasContent = (bundle,role) => Boolean(bundle[role+'Html']?.trim());
-const headers = ['Name', 'Batch No.', 'Specifications', 'Item / model', 'Manufacturer.', 'Remarks'];
+const headers = materialColumns;
+const originalHeaders = ['Name','Batch No.','Specifications','Item / model','Manufacturer.','Remarks'];
+const defaultNames = /^(?:abstract|experimental (?:purpose|design|procedure)|results (?:&|and) discussion|materials (?:&|and) instruments|upload file|attachments|conclusion|references \(text\))$/i;
+const moduleName=(mod,target)=>!mod.name || defaultNames.test(mod.name.trim()) ? target.name : mod.name;
+const existingLabels=mod=>mod.defineHeaders?.filter(name => !/^(?:上传文件|文件|附件|upload[_\s-]?files?|files?|attachments?)$/i.test(name)) ?? [];
+function columnLabels(mod) {
+  const names=existingLabels(mod);
+  // Never replace a working template's custom six column names with our defaults.
+  return names.length===6 && names.every(s=>typeof s==='string' && s.trim()) && !isDeepStrictEqual(names,originalHeaders)
+    ? names : headers;
+}
 
 // Only fixed, local diagnostics reach the CLI. Transport bodies, credentials and paths stay out.
 export class PublicationError extends Error {}
@@ -221,14 +231,14 @@ function identifyModules(modules) {
   return roles;
 }
 
-export function materialFields(rows) {
+export function materialFields(rows, labels=headers) {
   const config = JSON.stringify({ column_config: [
     ...headers.map((_, i) => ({ name: 'define_field' + (i + 1), show: true, width: '15.5%' })),
     { name: 'define_upload', show: false, width: '0%' },
     { name: 'define_add', show: true, width: '7%' },
   ] });
   const data = {
-    field_key: { upload_file: '文件', ...Object.fromEntries(headers.map((label, i) => ['field' + (i + 1), label])) },
+    field_key: { upload_file: '文件', ...Object.fromEntries(labels.map((label, i) => ['field' + (i + 1), label])) },
     field_value: rows.map(row => ({
       ...Object.fromEntries(headers.map((_, i) => ['data' + (i + 1), row[i] ?? ''])),
       upload_file_data: [], wms_product_id: '0', wms_batch_id: '0', wms_sync_status: '0', wms_inventory_id: '0',
@@ -242,14 +252,14 @@ function makeModule(mod, target, position, rows, html) {
   const info = {
     component_id: target.role === 'materials' ? 13 : Number(mod.componentId || target.componentId),
     component_type: target.role === 'materials' ? Number(mod.componentType || 2) : '',
-    name: mod.name || (target.role === 'attachments' ? '上传文件' : target.name), real_id: String(mod.relayId),
+    name: moduleName(mod,target), real_id: String(mod.relayId),
     exp_module_relay_id: Number(mod.relayId), class: position,
   };
   if (!Number.isSafeInteger(info.component_id) ||
       (target.role === 'materials' && !Number.isSafeInteger(info.component_type))) fail('Invalid module component number.');
   let data;
   if (target.role === 'materials') {
-    const materials = materialFields(rows);
+    const materials = materialFields(rows,columnLabels(mod));
     info.config = materials.config;
     data = materials.data;
   } else if (target.role === 'attachments') {
@@ -372,8 +382,9 @@ async function verifyDraft(client, read, before, payload, expectedHtml, rows, ex
         !isDeepStrictEqual(payload.base_data[key], after.base_data[key])) fail('Readback record associations differ.');
   }
   const materials = actualRoles.get('materials');
-  const fields = materials.defineHeaders.filter(name => !/^(?:上传文件|文件|附件|upload[_\s-]?files?|files?|attachments?)$/i.test(name));
-  if (!isDeepStrictEqual(fields, headers)) fail('Readback materials column headings differ.');
+  const fields = existingLabels(materials);
+  const expectedFields=payload.module_data.find(m=>m.info.component_id===13).data.field_key;
+  if (!isDeepStrictEqual(fields, headers.map((_,i)=>expectedFields['field'+(i+1)]))) fail('Readback materials column headings differ.');
   if (!isDeepStrictEqual(materials.defineRows, rows)) fail('Readback materials rows or cell values differ.');
   const files = actualRoles.get('attachments').uploadedFiles;
   checkFiles(files, expectedFiles);
@@ -417,9 +428,9 @@ async function publish(options, state) {
   if (options.previewOnly && (options.createNewPage || options.repairMaterialsRelayId !== undefined)) {
     fail('Read-only preview requires an existing draft and cannot repair modules.');
   }
-  const { bundle, directory } = await loadBundle(options);
+  const { bundle:source, directory } = await loadBundle(options);
+  const bundle = options.compactSections ? source : dailyBundle(source);
   const requested = targets.filter(t=>!optionalSections.includes(t.role) || hasContent(bundle,t.role));
-  const preserved = new Map();
   const inserted = new Set();
   const media = prepareMedia(bundle, options.imageUrlMap ?? {});
   let uploads = await readPendingImages(media, directory);
@@ -432,8 +443,7 @@ async function publish(options, state) {
     if (!options.keepTargetMetadata && (options[key] != null || value)) overrides[key] = value;
   }
   function editorContent(preflight = false) {
-    return bySection(role=>preserved.get(role) ??
-      replaceSources(bundle[role+'Html'] ?? '', media[role], media.urls, preflight));
+    return bySection(role=>replaceSources(bundle[role+'Html'] ?? '', media[role], media.urls, preflight));
   }
   function makePayload(baseData, modules, roles, html, pendingModules) {
     const base = { ...baseData, title: overrides.title ?? baseData.title ?? '', keywords: overrides.keywords ?? baseData.keywords ?? '' };
@@ -508,11 +518,18 @@ async function publish(options, state) {
   }
   let draft = await read();
   let roles = identifyModules(draft.modules);
+  const existingTextSections=legacyTextRoles.filter(s=>roles.has(s));
   if (repairRelay !== undefined && String(roles.get('materials')?.relayId) !== String(repairRelay)) {
     fail('The repaired relay does not match the materials module in the draft.');
   }
   if (options.reuseExistingImages === true) uploads = await reuseEditorImages(media, roles, uploads, client);
   const missing = requested.filter(target => !roles.has(target.role));
+  const renamed=targets.filter(t=>{
+    const mod=roles.get(t.role);
+    return mod && (moduleName(mod,t)!==mod.name ||
+      t.role==='materials' && !isDeepStrictEqual(existingLabels(mod),columnLabels(mod)));
+  }).map(t=>t.role);
+  if (missing.some(t=>t.componentId===11)) fail('Cannot create a legacy text module.');
   // An interrupted run can leave our empty, named editors appended below
   // Attachments. Reuse those slots in reading order. Never move populated
   // editors, custom names or a blank module with no local replacement.
@@ -520,26 +537,18 @@ async function publish(options, state) {
   for (const spec of requested) {
     const mod=roles.get(spec.role);
     if (attachmentIndex>=0 && mod && optionalSections.includes(spec.role) &&
-        draft.modules.indexOf(mod)>attachmentIndex && mod.name===spec.name &&
+        draft.modules.indexOf(mod)>attachmentIndex && moduleName(mod,spec)===spec.name &&
         Number(mod.componentId)===spec.componentId && !mod.editorHtml?.trim()) inserted.add(spec.role);
   }
-  for (const role of optionalSections) {
-    if (!roles.has(role) || hasContent(bundle,role)) continue;
-    if (options.compactSections===true) fail('Compact layout conflicts with existing optional modules.');
-    // Absence of a local section is never a request to blank an existing editor.
-    const existing = roles.get(role);
-    const {html} = await client.reloadModule(existing.relayId,0);
-    if (!html?.trim() || extractReloadEditorHtml(html)!==existing.editorHtml) {
-      fail('Incomplete optional editor readback. Check the record before retrying.');
-    }
-    preserved.set(role,existing.editorHtml);
-  }
+  // Whole-page updates replace the managed editors. Old named text slots
+  // stay bound to their relay IDs but receive no duplicate body content.
+  const unused=optionalSections.filter(s=>roles.has(s) && !hasContent(bundle,s));
   checkSize(draft.base_data, draft.modules, roles, missing);
   if (options.previewOnly) {
     // End the read-only path before the first add, image upload or save.
     // Report just the planned changes, without copying any draft text.
     const html=editorContent(true);
-    const changed=editorRoles(roles).filter(role=>!preserved.has(role) &&
+    const changed=editorRoles(roles).filter(role=>
       !isDeepStrictEqual(inspectEditor(roles.get(role).editorHtml ?? '',client.baseUrl),inspectEditor(html[role],client.baseUrl)));
     if (roles.has('materials') && !isDeepStrictEqual(roles.get('materials').defineRows,rows)) changed.push('materials');
     const names=new Set((roles.get('attachments')?.uploadedFiles ?? []).map(f=>f.fileName));
@@ -552,7 +561,7 @@ async function publish(options, state) {
     const clear=changed.filter(s=>s==='materials' ? rows.length===0 : !html[s].trim());
     return client.assertSafeResult({
       previewOnly:true, saved:false, verified:false, expId,tabName:draft.tabName,
-      add:missing.map(m=>m.role),changed,clear,metadata,preservedSections:[...preserved.keys()],
+      add:missing.map(m=>m.role),changed,clear,metadata,renamed,existingTextSections,
       imagesToUpload:uploads.length,attachmentsToUpload:planned.length,attachmentsSkipped:attachments.length-planned.length,
     });
   }
@@ -576,7 +585,7 @@ async function publish(options, state) {
     roles = newRoles;
     checkSize(draft.base_data, draft.modules, roles, []);
   }
-  if (roles.size !== requested.length + preserved.size || requested.some(t=>!roles.has(t.role))) fail('Draft modules were not mounted. Re-read the draft before retrying.');
+  if (roles.size !== requested.length + unused.length || requested.some(t=>!roles.has(t.role))) fail('Draft modules were not mounted. Re-read the draft before retrying.');
   for (const upload of uploads) {
     state.writing = true;
     const { url } = await client.uploadEditorImage(upload);
@@ -597,7 +606,6 @@ async function publish(options, state) {
     return true;
   });
   const beforeEditors = authSession && await reloadEditors(client, roles);
-  if (beforeEditors && [...preserved].some(([role,html])=>beforeEditors[role]!==html)) fail('Existing module changed while preparing the draft.');
   if (attachmentsSkipped.length) emitLog(options.onLog, 'warn', 'publish.skipped', {count:attachmentsSkipped.length});
   async function verify(readDraft, files, reloaded) {
     const started = Date.now();
@@ -611,10 +619,10 @@ async function publish(options, state) {
     }
   }
   const details = {expId,tabName:draft.tabName, modulesAdded:missing.length, imagesUploaded:uploads.length,
-    sections:editorRoles(roles), preservedSections:[...preserved.keys()], attachmentsUploaded:0, attachmentsSkipped};
+    sections:editorRoles(roles), replacedTextSections:existingTextSections, attachmentsUploaded:0, attachmentsSkipped};
   // An identical save can still create an audit entry. Use exact HTML here,
   // since the more permissive display comparison ignores some formatting.
-  if (options.skipUnchanged && !state.writing && !toUpload.length &&
+  if (options.skipUnchanged && !state.writing && !toUpload.length && !renamed.length &&
       isDeepStrictEqual(payload.base_data,draft.base_data) &&
       isDeepStrictEqual(roles.get('materials').defineRows,rows) &&
       details.sections.every(role=>roles.get(role).editorHtml===html[role])) {
@@ -636,9 +644,12 @@ async function publish(options, state) {
     const reloaded = await reloadEditors(client, actualRoles);
     // Compare both the view and the independent editor reload. Any discrepancy
     // makes a retry unsafe, including concurrent changes outside the edited fields.
-    const snapshot = d => d.modules.map(({editorHtml, defineRows, defineHeaders, ...identity}) => identity);
+    const snapshot = (d,expected=false) => d.modules.map(({editorHtml, defineRows, defineHeaders, ...identity},i) =>
+      expected ? {...identity,name:payload.module_data[i].info.name} : identity);
+    const sameOriginal=isDeepStrictEqual(snapshot(current),snapshot(draft));
+    const sameSent=isDeepStrictEqual(snapshot(current),snapshot(draft,true));
     if (!evidence.has(current) || !evidence.has(draft) ||
-        !isDeepStrictEqual(snapshot(current), snapshot(draft)) || current.tabName !== draft.tabName ||
+        !sameOriginal && !sameSent || current.tabName !== draft.tabName ||
         !Object.hasOwn(current.base_data, 'title') || !Object.hasOwn(current.base_data, 'keywords') ||
         originalFiles.some(f => !f.fileId || !f.fileName)) fail('Incomplete or changed draft after login.');
     for (const role of editorRoles(roles)) {
@@ -647,7 +658,7 @@ async function publish(options, state) {
     const comparable = { ...current, base_data: comparisonBase(current.base_data) };
     const hiddenMatch = hiddenControlsMatch(evidence.get(draft), evidence.get(current));
     emitLog(options.onLog, hiddenMatch ? 'info' : 'warn', 'eln.reconcile', {hiddenControlsMatch:hiddenMatch});
-    if (isDeepStrictEqual(comparable.base_data, comparisonBase(payload.base_data)) && isDeepStrictEqual(reloaded, html) && hiddenMatch) {
+    if (sameSent && isDeepStrictEqual(comparable.base_data, comparisonBase(payload.base_data)) && isDeepStrictEqual(reloaded, html) && hiddenMatch) {
       try {
         await verify(() => current, originalFiles, reloaded);
         return 'saved';

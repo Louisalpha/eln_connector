@@ -24,7 +24,7 @@ test('source checkout entry points work independently of portable artifacts', as
   assert.match(batch,/^@echo off\r\nchcp 65001/);
   assert.match(batch,/src\\local-gui-server\.mjs" --open/);
   assert.match(batch,/%USERPROFILE%\\\.cache\\codex-runtimes/);
-  for (const filename of ['src/pdf-record-compiler.mjs','src/record-blocks.mjs','src/runtime-logger.mjs','prompts/agent.md']) {
+  for (const filename of ['src/pdf-record-compiler.mjs','src/record-blocks.mjs','src/runtime-logger.mjs','prompts/agent.md','src/record-tools.mjs','prompts/eln-organize/SKILL.md']) {
     assert.ok(PORTABLE_SOURCES.includes(filename));
     await access(path.join(projectRoot,filename));
   }
@@ -54,7 +54,7 @@ test('Node packaging uses the same project files and single-file cleanup as the 
   const sourceBlock = powershell.match(/^\$sources\s*=\s*@\(([\s\S]*?)^\)/m);
   assert.ok(sourceBlock, 'PowerShell package source list');
   const expected = Array.from(sourceBlock[1].matchAll(/'([^']+)'/g), match => match[1].replaceAll('\\', '/'));
-  assert.equal(new Set(expected).size, 23);
+  assert.equal(new Set(expected).size, 25);
   assert.ok(PORTABLE_SOURCES.includes('src/record-sections.mjs'));
   assert.deepEqual(PORTABLE_SOURCES.map(file => file.replaceAll('\\', '/')).sort(), expected.sort());
   assert.ok(node.includes('鹰谷实验记录助手.exe'));
@@ -114,7 +114,7 @@ test('update restores its old files on a simulated compile failure, then updates
   const batch = '启动鹰谷实验记录助手.bat', exe = '鹰谷实验记录助手.exe';
   const names = [...PORTABLE_SOURCES, 'runtime/node.exe', batch, exe];
   try {
-    for (const dir of ['src', 'launcher', 'ui', 'docs', 'prompts', 'output', 'output/src']) {
+    for (const dir of ['src', 'launcher', 'ui', 'docs', 'prompts', 'prompts/eln-organize', 'output', 'output/src']) {
       const full = path.join(root, dir);
       await mkdir(full);
       dirs.push(full);
@@ -144,7 +144,7 @@ test('update restores its old files on a simulated compile failure, then updates
     failCompile = false;
     assert.equal(buildPortableDist(options, deps), outDir);
     for (const name of names.filter(name => ![exe, PORTABLE_SOURCES[0]].includes(name))) files.push(path.join(outDir, name));
-    for (const dir of ['ui','runtime','docs','prompts']) dirs.push(path.join(outDir,dir));
+    for (const dir of ['ui','runtime','docs','prompts','prompts/eln-organize']) dirs.push(path.join(outDir,dir));
     assert.equal(await readFile(path.join(outDir,exe),'utf8'), 'fixture compiled');
     assert.equal(await readFile(path.join(outDir,PORTABLE_SOURCES[0]),'utf8'), 'fixture source ' + PORTABLE_SOURCES[0]);
     assert.deepEqual((await readdir(outDir)).sort(), ['docs','prompts','runtime','src','ui',batch,exe].sort());

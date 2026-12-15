@@ -74,6 +74,10 @@ export function colloquialDocx() {
   return packBody([p('按编号放好虚构纸片。'),p('下一步测定纸模型的收率。'),
     p('结果：测得折痕间距为 8 mm。'),picture('rBody'),p('记录操作日志。')]);
 }
+export function stationeryDocx() {
+  return packBody([p('材料与仪器','Heading1'),p('• 彩纸'),p('• 直尺'),p('仪器：直尺'),
+    p('实验操作','Heading1'),p('将彩纸裁成两块。'),p('材料：白纸未使用，改为彩纸。')]);
+}
 
 export function paperBridgeDocx() {
   return packBody([
