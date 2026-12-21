@@ -1,0 +1,5 @@
+# Keep plugin bytes identical on Windows even with core.autocrlf=true.
+* text=auto eol=lf
+*.png binary
+*.docx binary
+*.zip binary

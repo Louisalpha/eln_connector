@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -8,7 +9,7 @@ import { compileDocxFile } from './docx-record-compiler.mjs';
 import { createAuthSession, MfaRequiredError } from './ineln-auth.mjs';
 import { prepareAttachments, resolveExperiment, uploadAttachment } from './ineln-targets-attachments.mjs';
 import { checkDraftAcknowledgement, comparisonBase, comparisonEvidence, completeBaseControls, createInElnClient, decodeTempData, DraftSaveUnconfirmedError, hiddenControlsMatch, isObject, MAX_UPLOADED_IMAGE_URL_BYTES, parseExperimentViewResponse, preflightTempData, recordId, safeImageUrl } from './ineln-protocol.mjs';
-import { associationFields, extractReloadEditorHtml, htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
+import { associationFields, extractReloadEditorHtml, getInnerHtml, htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
 import { emitLog } from './runtime-logger.mjs';
 import { bySection, compactBundle, dailyBundle, isEditorType, legacyTextRoles, materialColumns, optionalSections, sectionOfEditor, sections, sectionSpecs } from './record-sections.mjs';
 
@@ -146,7 +147,7 @@ async function readPendingImages(media, directory) {
   return uploads;
 }
 
-async function reuseEditorImages(media, roles, uploads, client) {
+async function reuseEditorImages(media, roles, uploads, client, onRead) {
   if (client.matchEditorImage) {
     const pending = new Set(uploads);
     const seen = new Set();
@@ -157,6 +158,7 @@ async function reuseEditorImages(media, roles, uploads, client) {
         if (!pending.size) break;
         if (!attrs.src || Object.hasOwn(attrs,'srcset') || seen.has(attrs.src)) continue;
         seen.add(attrs.src);
+        onRead?.();
         for (const match of await client.matchEditorImage(attrs.src,[...pending])) {
           if (!pending.delete(match)) continue;
           media.urls.set(match.key,attrs.src);
@@ -177,7 +179,10 @@ async function reuseEditorImages(media, roles, uploads, client) {
       const upload = byKey.get(local.src);
       if (!upload || !src || Object.hasOwn(image.attrs, 'srcset')) continue;
       const cacheKey = JSON.stringify([local.src, src]);
-      if (!checked.has(cacheKey)) checked.set(cacheKey, await client.imageMatches(src, upload.bytes));
+      if (!checked.has(cacheKey)) {
+        onRead?.();
+        checked.set(cacheKey, await client.imageMatches(src, upload.bytes));
+      }
       if (checked.get(cacheKey)) local.reuseUrl = src;
     }
   }
@@ -322,11 +327,12 @@ function checkFiles(files, expected) {
   if (!isDeepStrictEqual(pairs(files), pairs(expected))) fail('Readback attachments differ.');
 }
 
-async function reloadEditors(client, roles) {
+async function reloadEditors(client, roles, proof) {
   const html = {};
   for (const role of editorRoles(roles)) {
     const reply = await client.reloadModule(roles.get(role).relayId, 0);
     if (typeof reply.html !== 'string') fail('Incomplete editor readback.');
+    proof?.reload(reply.html, roles.get(role).relayId);
     html[role] = extractReloadEditorHtml(reply.html);
   }
   return html;
@@ -334,7 +340,7 @@ async function reloadEditors(client, roles) {
 
 // Normalization supplies empty defaults for previews. A missing field must
 // never count as evidence that the server still has the original empty value.
-function readbackEvidence(response, parsed) {
+function readbackEvidence(response, parsed, allowEmpty = false, reviewing = false) {
   const sources = [response, response?.data].filter(isObject);
   const html = sources.find(v => typeof v.contentHtml === 'string')?.contentHtml;
   if (html !== undefined) {
@@ -342,7 +348,7 @@ function readbackEvidence(response, parsed) {
     const hasClass = (n,key) => (n.attrs.class || '').split(/\s+/).includes(key);
     if (!completeBaseControls(nodes)) return false;
     const lines = nodes.filter(n => hasClass(n,'modul_line'));
-    const complete = lines.length === parsed.modules.length && lines.length>=4 && lines.every((line, i) => {
+    const complete = lines.length === parsed.modules.length && (reviewing || lines.length>=4 || (allowEmpty && !lines.length)) && lines.every((line, i) => {
       const children = htmlElements(line), mod = parsed.modules[i];
       if (!mod || !children.some(n => n.attrs['data-type'] === mod.dataType)) return false;
       if (isEditorType(mod.dataType)) return children.some(n => n.tag === 'script' && hasClass(n,'tinymce_textarea'));
@@ -355,7 +361,7 @@ function readbackEvidence(response, parsed) {
     sources.filter(v => typeof v.tempData === 'string').map(v => decodeTempData(v.tempData))[0];
   if (!wire || !['title','keywords'].every(k => typeof wire.base_data[k] === 'string')) return false;
   const modules = Object.values(wire.module_data).flat(1);
-  const complete = modules.length === parsed.modules.length && modules.length>=4 && modules.every((m,i) => {
+  const complete = modules.length === parsed.modules.length && (reviewing || modules.length>=4) && modules.every((m,i) => {
     const type = parsed.modules[i]?.dataType;
     const data = m[type] ?? m.data;
     if (isEditorType(type)) return [m.editorHtml,data?.html,data].some(v => typeof v === 'string');
@@ -363,7 +369,177 @@ function readbackEvidence(response, parsed) {
     return type === 'define_data' && parsed.modules[i].defineHeaders.length >= 6 &&
       [m.defineRows,data?.rows,data?.field_value,data].some(Array.isArray);
   });
-  return complete && {base_data:wire.base_data, module_data:wire.module_data};
+  return complete && (reviewing ? wire : {base_data:wire.base_data, module_data:wire.module_data});
+}
+
+// An existing draft can legitimately lack sections which this save will add.
+// Pin every section that IS present, including unparsed controls, editor HTML
+// and file metadata. Never include a response envelope or a session header.
+function reviewTarget(response, draft, snapshot, pin) {
+  if (pin && !snapshot) fail('无法完整核对目标草稿，请重新读取。');
+  const volatile = /^(?:last_tab_open_time|_?nonce|(?:csrf|csp)[_-]?nonce)$/i;
+  const base = draft.base_data;
+  const sources = [...new Set([response, response?.data, snapshot])].filter(isObject)
+    .flatMap(source => [source, source.base_data].filter(isObject));
+  if (!clearId(base.experiment_id) || sources.some(source =>
+      ['edit','editable'].some(k=>Object.hasOwn(source,k) && ![true,1,'1'].includes(source[k])) ||
+      ['expId','exp_id','experiment_id','experimentId'].some(k=>Object.hasOwn(source,k) && String(source[k])!==base.experiment_id)))
+    fail('Expected the specified editable draft.');
+  let evidence = snapshot?.module_data;
+  if (typeof snapshot === 'string') {
+    const nodes = htmlElements(parseHtml(snapshot));
+    const lines = nodes.filter(node=>hasClass(node,'modul_line'));
+    const controls = nodes.filter(node=>['input','textarea','select'].includes(node.tag) &&
+      !lines.some(line=>node.start>=line.start && node.end<=line.end));
+    // ID-only controls must also survive keepTargetMetadata and readback.
+    for (const key of ['title','keywords']) {
+      const fields = controls.filter(n=>n.attrs.id===key || n.attrs.name?.toLowerCase()===key);
+      if (fields.length !== 1) fail('无法唯一确定目标草稿的标题或关键词，请重新读取。');
+      base[key] = fields[0].attrs.value ?? htmlText(fields[0]);
+    }
+    if (!pin) return;
+    // Ignore only known per-read fields. Identical words inside the editor
+    // or an attachment caption are part of the reviewed content.
+    const ignore = nodes.filter(n=>['script','style'].includes(n.tag)).map(n=>n.attrRanges.nonce);
+    for (const n of controls) {
+      if (n.tag==='input' && (hasClass(n,'last_tab_open_time') || volatile.test(n.attrs.name) || volatile.test(n.attrs.id)))
+        ignore.push(n.attrRanges.value);
+    }
+    let offset = 0;
+    const parts = [];
+    for (const {start,end} of ignore.filter(Boolean).sort((a,b)=>a.start-b.start)) {
+      parts.push(snapshot.slice(offset,start));
+      offset=end;
+    }
+    evidence=parts.join('')+snapshot.slice(offset);
+  }
+  if (!pin) return;
+  const versions = sources.map(fields => Object.fromEntries(Object.entries(fields)
+    .filter(([k])=>/version|revision|etag|^(?:updated_at|modified_at|update_time|lastModified)$/i.test(k))))
+    .filter(fields=>Object.keys(fields).length);
+  const value = {...draft,versions,evidence};
+  const stable = JSON.stringify(value,(_,v)=>isObject(v)
+    ? Object.fromEntries(Object.keys(v).filter(k=>!volatile.test(k)).sort().map(key=>[key,v[key]])) : v);
+  return {expId:base.experiment_id,fingerprint:createHash('sha256').update(stable).digest('hex'),title:base.title};
+}
+
+// This additional proof is local to a single, explicitly requested new page.
+// No account renewal, second save, previous-page lookup or cross-run recovery.
+const clearId = id => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,95}$/i.test(id) && !/^0+$/.test(id);
+const hasClass = (node, name) => (node.attrs.class ?? '').split(/\s+/).includes(name);
+const plainStyle = /^(?:font-family|font-weight|text-align|text-indent)\s*:\s*[-'"a-z0-9., %]+$/i;
+const plainEditor = html => !/<!|<\?/i.test(html) && htmlElements(parseHtml(html)).every(node =>
+  /^(p|br|span|h[1-6]|em|strong|b|i|u|sub|sup|li|ol|ul|blockquote)$/.test(node.tag) &&
+  Object.keys(node.attrs).every(k => k === 'style' && node.attrs[k].split(';').every(s => !s.trim() || plainStyle.test(s.trim()))));
+
+function identifiedModule(line, relay, editor) {
+  if (line.attrs.id !== 'modul_line_' + relay) return false;
+  const nodes = htmlElements(line);
+  const ids = nodes.filter(node => hasClass(node,'modul_part_id'));
+  return ids.length === 1 && ids[0].attrs['data-id'] === relay &&
+    nodes.filter(node => node.tag === 'script' && hasClass(node,'tinymce_textarea')).length === Number(editor);
+}
+
+// A template label and an empty rich-text shell are harmless for a normal
+// acknowledged save. Neither counts as strict evidence of an empty new page.
+const meaningful = value => String(value ?? '').replace(/[\u200b-\u200f\u2060\ufeff]/g, '').trim();
+function occupiedEditor(html, role) {
+  if (!html) return false;
+  const root = parseHtml(html);
+  if (htmlElements(root, node => /^(img|svg|video|audio|iframe|object|embed|canvas)$/.test(node.tag) ||
+      node.attrs.src || node.attrs.href || /url\s*\(/i.test(node.attrs.style ?? '')).length) return true;
+  const text = meaningful(htmlText(root));
+  return Boolean(text && (!role || sectionOfEditor(text) !== role));
+}
+
+function requireVacantPage(roles, reloaded) {
+  for (const [role, mod] of roles) {
+    if (mod.defineRows.some(row => row.some(meaningful)) ||
+        mod.uploadedFiles.some(file => meaningful(file.fileId) || meaningful(file.fileName)) ||
+        mod.links?.length || occupiedEditor(reloaded?.[role] ?? mod.editorHtml, role)) {
+      fail('新建的目标页已有正文、材料或附件，已停止保存。请核对该页。');
+    }
+  }
+}
+
+function readbackProof(options, bundle, media, attachments) {
+  const session = options.authSession;
+  if (options.recoverOnReadback !== true || options.createNewPage !== true || options.verify !== true ||
+      !options.bundle || !session || options.client || options.onMfaChallenge || !session.baseUrl ||
+      typeof options.onTargetResolved !== 'function' || !clearId(options.bookId) ||
+      bundle.materialsRows.length || mediaReferences(media).length || attachments.length ||
+      options.attachSource || options.attachDocx || options.extraAttachmentPaths?.length ||
+      !sections.every(role => plainEditor(bundle[role+'Html'] ?? '')) ||
+      !['procedureHtml','resultsHtml'].every(key => /[\p{L}\p{N}]/u.test(htmlText(parseHtml(bundle[key]))))) return;
+  let stable = true, signature, sent = false, lost = false, createdId, responseStatus;
+  const authSession = {
+    baseUrl: session.baseUrl,
+    headerFor(url) {
+      const route = url.searchParams.get('r');
+      if (sent && route !== 'experiment/view-exp' && route !== 'experiment/reload-module') {
+        fail('Draft save already attempted. Only readback is allowed.');
+      }
+      const header = session.headerFor(url);
+      const fingerprint = createHash('sha256').update(header ?? '').digest('hex');
+      signature ??= fingerprint;
+      if (!header || fingerprint !== signature) stable = false;
+      if (route === 'experiment/save-experiment') sent = lost = true;
+      return header;
+    },
+    ingest(url, response) {
+      if (url.searchParams.get('r') === 'experiment/save-experiment') {
+        // The protocol has already classified transport failures. If a
+        // response arrived, any nonempty business/error body is ambiguous.
+        responseStatus = response?.status;
+        lost = Boolean(response && !response.redirected && (!response.url || response.url === url.href) &&
+          (response.body === null || (response.ok && response.headers?.get('content-length') === '0' && !response.headers?.has('transfer-encoding'))) &&
+          (response.ok || [408, 500, 502, 503, 504].includes(response.status)));
+      }
+      return session.ingest(url, response);
+    },
+    assertSafeResult: value => session.assertSafeResult(value),
+  };
+  return {
+    authSession,
+    lost: status => sent && lost && stable && responseStatus === status,
+    creation(reply) {
+      const id = recordId(reply.data?.id);
+      if (!clearId(id) || [reply, reply.data].some(part =>
+          Object.hasOwn(part, 'created') && ![true, 1, '1', 'true'].includes(part.created) ||
+          Object.hasOwn(part, 'existing') && ![false, 0, '0', 'false'].includes(part.existing) ||
+          ['book_id','bookId'].some(k => part[k] != null && String(part[k]) !== options.bookId))) {
+        fail('Could not confirm the new page and its book.');
+      }
+      checkDraftAcknowledgement(reply, id);
+      createdId = id;
+      return reply;
+    },
+    reload(html, relay) {
+      const lines = htmlElements(parseHtml(html), node => hasClass(node, 'modul_line'));
+      if (lines.length !== 1 || !identifiedModule(lines[0], relay, true)) stable = false;
+    },
+    view(html, draft) {
+      if (typeof html !== 'string' || !draft.tabName?.trim() || !draft.base_data.exp_page?.trim() ||
+          draft.base_data.experiment_id !== createdId || draft.base_data.book_id !== options.bookId) { stable = false; return; }
+      const nodes = htmlElements(parseHtml(html));
+      const controls = nodes.filter(node => ['input','textarea','select'].includes(node.tag));
+      for (const key of ['title','keywords','exp_page','book_id']) {
+        const fields = controls.filter(node => node.attrs.id === key || node.attrs.name === key);
+        if (fields.length !== 1 || ['title','keywords'].includes(key) && fields[0].attrs.name !== key) stable = false;
+      }
+      const lines = nodes.filter(node => hasClass(node, 'modul_line'));
+      if (lines.length !== draft.modules.length || draft.modules.some((mod, i) =>
+        !identifiedModule(lines[i], mod.relayId, isEditorType(mod.dataType)))) stable = false;
+      if (!sent) for (const line of lines) {
+        const editors = htmlElements(line, node => node.tag === 'script' && hasClass(node, 'tinymce_textarea'));
+        if (editors.slice(1).some(node => occupiedEditor(getInnerHtml(node)))) {
+          fail('新建的目标页包含额外正文，已停止保存。请核对该页。');
+        }
+      }
+      if (!sent && (draft.base_data.title !== '' || draft.base_data.keywords !== '' || draft.base_data.define_item !== '[]' ||
+          draft.modules.some(mod => mod.editorHtml || mod.uploadedFiles.length || mod.defineRows.length || mod.links?.length))) stable = false;
+    },
+  };
 }
 
 async function verifyDraft(client, read, before, payload, expectedHtml, rows, expectedFiles, reloaded) {
@@ -412,6 +588,7 @@ export async function publishDocxHeadless(options = {}) {
     return report;
   }
   catch (error) {
+    if (!state.writing) options.onNoWrite?.();
     if (error instanceof MfaRequiredError) {
       if (!state.writing) return error.challenge;
       emitLog(options.onLog, 'error', 'publish.failed', {durationMs:Date.now()-started});
@@ -423,7 +600,12 @@ export async function publishDocxHeadless(options = {}) {
 }
 
 async function publish(options, state) {
+  if (options.recoverOnReadback === true) options = {...options};
+  const reviewing = options.createNewPage !== true && options.onReviewTarget !== undefined;
+  if (reviewing && (typeof options.onReviewTarget !== 'function' || options.repairMaterialsRelayId !== undefined))
+    fail('目标草稿核对必须在首次写入前完成。');
   if (options.previewOnly !== undefined && typeof options.previewOnly !== 'boolean') fail('Invalid preview mode.');
+  if (options.recoverOnReadback !== undefined && typeof options.recoverOnReadback !== 'boolean') fail('Invalid readback recovery option.');
   if (options.skipUnchanged !== undefined && typeof options.skipUnchanged !== 'boolean') fail('Invalid duplicate-save setting.');
   if (options.previewOnly && (options.createNewPage || options.repairMaterialsRelayId !== undefined)) {
     fail('Read-only preview requires an existing draft and cannot repair modules.');
@@ -477,7 +659,9 @@ async function publish(options, state) {
     checkSize({experiment_id: options.expId ?? '', book_id: options.bookId ?? ''}, [], new Map(), requested);
   }
   const authSession = options.authSession ?? ((options.credentials || options.account || options.password) && createAuthSession(options));
-  const client = options.client ?? createInElnClient({...options, authSession});
+  const guardNew = options.recoverOnReadback === true && options.createNewPage === true;
+  const proof = readbackProof(options, bundle, media, attachments);
+  const client = options.client ?? createInElnClient({...options, authSession: proof?.authSession ?? authSession});
   if (options.repairMaterialsRelayId !== undefined && options.expId == null) fail('Repair requires an explicit record ID.');
   if (authSession) {
     const login = await authSession.login();
@@ -487,11 +671,18 @@ async function publish(options, state) {
       const next = await authSession.login({mfaCodeInfo:{code}});
       if (next.mfaRequired) throw new MfaRequiredError(next);
     }
+    if (proof && login.authenticated !== true) fail('Expected an authenticated session.');
   }
   if (options.createNewPage === true) state.writing = true;
-  const expId = await resolveExperiment(client, options);
+  const resolver = proof ? {requestDraftRoute: async (...args) => proof.creation(await client.requestDraftRoute(...args))} : client;
+  const expId = await resolveExperiment(resolver, options);
+  // Let the local caller journal only the page ID before any further write.
+  const journaled = await options.onTargetResolved?.({expId});
+  if (proof && journaled === false) fail('Could not record the new page identity.');
   const evidence = new WeakMap();
-  async function read() {
+  let review, checkedImages = false;
+  const changedTarget = '目标草稿已变化或确认已失效，请重新核对。';
+  async function read(initial = false, recheck = false) {
     const reply = await client.viewExperiment(expId);
     const parsed = parseExperimentViewResponse(reply);
     if (parsed.editable !== true || String(parsed.base_data.experiment_id) !== expId) fail('Expected the specified editable draft.');
@@ -499,14 +690,30 @@ async function publish(options, state) {
     for (const key of ['title', 'keywords']) {
       if (typeof (overrides[key] ?? parsed.base_data[key] ?? '') !== 'string') fail('Draft title and keywords must be strings.');
     }
-    const snapshot = readbackEvidence(reply, parsed);
-    if (snapshot) evidence.set(parsed, snapshot);
+    const pin = reviewing && (initial || recheck);
+    const snapshot = readbackEvidence(reply, parsed, initial && Boolean(proof), pin);
+    if (reviewing) {
+      const observed = reviewTarget(reply, parsed, snapshot, pin);
+      if (initial) review = observed;
+      else if (recheck && !isDeepStrictEqual(observed, review)) fail(changedTarget);
+    }
+    proof?.view(snapshot, parsed);
+    if (snapshot) evidence.set(parsed, pin && isObject(snapshot)
+      ? {base_data:snapshot.base_data, module_data:snapshot.module_data} : snapshot);
     return parsed;
   }
   async function readComplete() {
     const draft = await read();
     if (!evidence.has(draft)) fail('Incomplete draft readback. Check the record before retrying.');
     return draft;
+  }
+  // Image comparison or independent editor reads can take time. Revalidate
+  // the approved page exactly once after such reads and before the first
+  // mutation. A second read cannot issue another confirmation.
+  async function recheckReview(editors) {
+    if (editors && Object.entries(editors).some(([role,html])=>roles.get(role)?.editorHtml!==html)) fail(changedTarget);
+    if (options.expNum!=null && await resolveExperiment(client,{expNum:options.expNum})!==expId) fail(changedTarget);
+    await read(false,true);
   }
   const repairRelay = options.repairMaterialsRelayId;
   if (repairRelay !== undefined) {
@@ -516,13 +723,24 @@ async function publish(options, state) {
     state.writing = true;
     await client.saveSingleModule({ expId, moduleData });
   }
-  let draft = await read();
+  const initial = await read(true);
+  let draft = initial;
   let roles = identifyModules(draft.modules);
+  if (reviewing) {
+    let accepted;
+    try {
+      client.assertSafeResult?.(review);
+      accepted = await options.onReviewTarget({...review}) !== false;
+    } catch { /* No callback diagnostics or authentication challenges escape. */ }
+    if (!accepted) fail(changedTarget);
+  }
+  if (guardNew) requireVacantPage(roles);
   const existingTextSections=legacyTextRoles.filter(s=>roles.has(s));
   if (repairRelay !== undefined && String(roles.get('materials')?.relayId) !== String(repairRelay)) {
     fail('The repaired relay does not match the materials module in the draft.');
   }
-  if (options.reuseExistingImages === true) uploads = await reuseEditorImages(media, roles, uploads, client);
+  if (options.reuseExistingImages === true) uploads = await reuseEditorImages(media, roles, uploads, client,
+    reviewing ? ()=>{checkedImages=true;} : undefined);
   const missing = requested.filter(target => !roles.has(target.role));
   const renamed=targets.filter(t=>{
     const mod=roles.get(t.role);
@@ -565,6 +783,7 @@ async function publish(options, state) {
       imagesToUpload:uploads.length,attachmentsToUpload:planned.length,attachmentsSkipped:attachments.length-planned.length,
     });
   }
+  if (reviewing && checkedImages && (missing.length || uploads.length)) await recheckReview();
   for (const [i, target] of missing.entries()) {
     state.writing = true;
     await client.addModule({ expId, name: target.name, componentId: target.componentId,
@@ -576,6 +795,7 @@ async function publish(options, state) {
       fail('Record associations changed while preparing modules. Re-read the draft.');
     }
     const newRoles = identifyModules(updated.modules);
+    if (guardNew) requireVacantPage(newRoles);
     for (const [role, original] of roles) {
       if (!isDeepStrictEqual(original,newRoles.get(role))) fail('Existing module changed while adding draft modules.');
     }
@@ -586,6 +806,8 @@ async function publish(options, state) {
     checkSize(draft.base_data, draft.modules, roles, []);
   }
   if (roles.size !== requested.length + unused.length || requested.some(t=>!roles.has(t.role))) fail('Draft modules were not mounted. Re-read the draft before retrying.');
+  const preflightEditors = guardNew && authSession && await reloadEditors(client, roles, proof);
+  if (preflightEditors) requireVacantPage(roles, preflightEditors);
   for (const upload of uploads) {
     state.writing = true;
     const { url } = await client.uploadEditorImage(upload);
@@ -605,7 +827,7 @@ async function publish(options, state) {
     boundNames.add(file.fileName);
     return true;
   });
-  const beforeEditors = authSession && await reloadEditors(client, roles);
+  const beforeEditors = preflightEditors || (authSession && await reloadEditors(client, roles, proof));
   if (attachmentsSkipped.length) emitLog(options.onLog, 'warn', 'publish.skipped', {count:attachmentsSkipped.length});
   async function verify(readDraft, files, reloaded) {
     const started = Date.now();
@@ -637,11 +859,11 @@ async function publish(options, state) {
     return client.assertSafeResult({...details, unchanged:true, saved:false, verified:true,
       receiptConfirmed:false, receiptRecovered:false, readback});
   }
-  async function reconcile() {
+  async function reconcile(first) {
     if (!beforeEditors) fail('Original draft contents are unavailable for comparison.');
     const current = await read();
     const actualRoles = identifyModules(current.modules);
-    const reloaded = await reloadEditors(client, actualRoles);
+    const reloaded = await reloadEditors(client, actualRoles, proof);
     // Compare both the view and the independent editor reload. Any discrepancy
     // makes a retry unsafe, including concurrent changes outside the edited fields.
     const snapshot = (d,expected=false) => d.modules.map(({editorHtml, defineRows, defineHeaders, ...identity},i) =>
@@ -656,6 +878,9 @@ async function publish(options, state) {
       if (actualRoles.get(role).editorHtml !== reloaded[role]) fail('Editor view and reload disagree.');
     }
     const comparable = { ...current, base_data: comparisonBase(current.base_data) };
+    if (first && (!isDeepStrictEqual(first.editors, reloaded) ||
+        !isDeepStrictEqual({...first.page, base_data: comparisonBase(first.page.base_data)}, comparable) ||
+        !isDeepStrictEqual(comparisonEvidence(evidence.get(first.page)), comparisonEvidence(evidence.get(current))))) return 'partial';
     const hiddenMatch = hiddenControlsMatch(evidence.get(draft), evidence.get(current));
     emitLog(options.onLog, hiddenMatch ? 'info' : 'warn', 'eln.reconcile', {hiddenControlsMatch:hiddenMatch});
     if (sameSent && isDeepStrictEqual(comparable.base_data, comparisonBase(payload.base_data)) && isDeepStrictEqual(reloaded, html) && hiddenMatch) {
@@ -669,10 +894,17 @@ async function publish(options, state) {
     fail('Draft changed partially or concurrently after login. Inspect the page before retrying.');
   }
   let receiptConfirmed = true, receiptRecovered = false, receiptHttpStatus;
+  if (reviewing && !state.writing && (checkedImages || beforeEditors && Object.keys(beforeEditors).length))
+    await recheckReview(beforeEditors);
   try {
     state.writing = true;
-    const receipt = checkDraftAcknowledgement(await client.saveExperimentDraft(payload, {reconcile}), expId);
-    receiptRecovered = Boolean(receipt?.recovered);
+    // The protocol normally retries an expired save if its reconciliation
+    // finds the original unchanged. An opt-in new page never authorizes that
+    // retry, including pages outside the plain-text recovery subset.
+    const afterExpiry = () => guardNew ? 'partial' : reconcile();
+    const receipt = checkDraftAcknowledgement(await client.saveExperimentDraft(payload, {reconcile: afterExpiry}), expId);
+    // The single-session client cannot manufacture the login renewal marker.
+    receiptRecovered = !proof && Boolean(receipt?.recovered);
     receiptConfirmed = !receiptRecovered;
   } catch (error) {
     if (!(error instanceof DraftSaveUnconfirmedError)) throw error;
@@ -680,18 +912,43 @@ async function publish(options, state) {
     receiptConfirmed = false;
     receiptHttpStatus=error.httpStatus;
   }
-  emitLog(options.onLog, receiptConfirmed || receiptRecovered ? 'info' : 'warn', 'publish.receipt',
-    {receiptConfirmed,receiptRecovered,httpStatus:receiptHttpStatus});
   const summary = { ...details, saved: receiptConfirmed || receiptRecovered ? true : null, receiptConfirmed, receiptRecovered,
     ...(receiptHttpStatus ? {receiptHttpStatus} : {}), verified: false };
+  const logReceipt = () => emitLog(options.onLog, summary.saved ? 'info' : 'warn', 'publish.receipt',
+    {receiptConfirmed,receiptRecovered:summary.receiptRecovered,httpStatus:receiptHttpStatus});
+  const proveLoss = !receiptConfirmed && !receiptRecovered && proof?.lost(receiptHttpStatus);
+  if (!proveLoss) logReceipt();
   let readback;
   if (!receiptConfirmed || toUpload.length) {
-    try { readback = await verify(readComplete, originalFiles); }
+    let first;
+    try {
+      if (proveLoss && evidence.has(initial) && evidence.has(draft) &&
+          initial.tabName === draft.tabName && isDeepStrictEqual(comparisonBase(initial.base_data),comparisonBase(draft.base_data)) &&
+          hiddenControlsMatch(evidence.get(initial),evidence.get(draft)) && !originalFiles.length &&
+          !roles.get('materials').defineRows.length && Object.values(beforeEditors).every(value => value === '')) {
+        const page = await readComplete();
+        const editors = await reloadEditors(client, identifyModules(page.modules), proof);
+        readback = await verify(() => page, originalFiles, editors);
+        first = {page, editors};
+      } else readback = await verify(readComplete, originalFiles);
+    }
     catch (error) {
+      if (proveLoss) logReceipt();
       if (!receiptConfirmed) fail('Draft save unconfirmed. Check the record before retrying.');
       if (error instanceof PublicationError) throw error;
       fail('Draft save was accepted but readback could not be verified.');
     }
+    // A regular visual comparison alone cannot establish a new successful
+    // write. Require a second stable view and exact, independently reloaded
+    // HTML. Neither a mismatch nor an unavailable second read triggers a save.
+    if (first && proof.lost(receiptHttpStatus)) {
+      try {
+        if (await reconcile(first) === 'saved' && proof.lost(receiptHttpStatus)) {
+          Object.assign(summary, {saved: true, receiptRecovered: true, readbackRecovered: true});
+        }
+      } catch { /* The first read remains verified, but the receipt is uncertain. */ }
+    }
+    if (proveLoss) logReceipt();
   }
   if (!readback && options.verify === false && !toUpload.length) return client.assertSafeResult(summary);
   const added = [];

@@ -1,0 +1,35 @@
+/* Keep the first unanswered item reachable above the photo, including when
+   the WorkBuddy pane stacks the source and the transcript vertically. */
+.workbuddy .photo-source .between{flex-wrap:wrap;gap:4px}
+.workbuddy .photo-source .inline{margin-left:auto}
+.workbuddy #photoJump{
+  min-height:32px;padding:5px 9px;font-size:13px;
+  color:#744a11;background:#fff4df;border-color:#eedcb6;
+}
+.workbuddy #photoJump::after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:-3px 2px 0 0}
+.workbuddy #photoJump:hover{background:#ffedc5;border-color:#c9a665}
+.workbuddy .photo-strip:has(#photoAddLabel[hidden]):not(:has(#photoThumbs button:nth-child(2))){display:none}
+.workbuddy #photoReview :is(input,textarea)::placeholder{color:#597173}
+.workbuddy #photoReview :is(input,textarea,button){scroll-margin-block:12px}
+.workbuddy #photoReview .photo-quote{min-height:28px;text-decoration:underline;text-underline-offset:3px;text-decoration-color:#d4b784}
+.workbuddy .photo-question .quiet{color:#526667}
+.workbuddy .photo-question .quiet[aria-pressed=true]{color:var(--dark)}
+.workbuddy .photo-question:focus-within{border-color:#cda55e}
+.workbuddy #photoQueries>.hint{margin-top:8px}
+.workbuddy #step1 #imageActions #photoApply:disabled{
+  opacity:1;background:#edf3f2;color:#526667;border-color:#d8e5e3;box-shadow:none;
+}
+.workbuddy #photoWarning{overflow-wrap:anywhere}
+
+@media(max-width:720px){
+  /* Stacked photos and the transcript share one vertical scroll area. */
+  .workbuddy #pictureCopies{max-height:none}
+  .workbuddy #imagePane .photo-grid{gap:8px}
+  .workbuddy #imagePane .between{margin-bottom:5px}
+  .workbuddy #photoIndex{font-size:15px}
+  .workbuddy #photoView[data-zoom=false]{height:auto}
+  .workbuddy #photoView[data-zoom=false] img{height:auto;max-height:clamp(170px,32dvh,300px)}
+  .workbuddy #photoText{field-sizing:content;min-height:108px;max-height:clamp(155px,32dvh,280px)}
+  .workbuddy #photoQuestions .photo-question{padding:9px 10px}
+  .workbuddy #photoQuestions .inline{gap:2px}
+}

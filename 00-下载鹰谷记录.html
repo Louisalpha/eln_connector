@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>下载鹰谷记录 · v2.0.0</title>
+<style>
+:root{font:16px/1.6 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1b3537;background:#f2f7f5;--green:#066b60;--muted:#496462;--line:#d6e4df}
+*{box-sizing:border-box}
+body{max-width:900px;margin:clamp(20px,5vh,54px) auto;padding:0 20px}
+header,header span,.download,.command,footer{display:flex;align-items:center}
+header{justify-content:space-between;margin-bottom:18px}
+header span{gap:11px;font-weight:700;font-size:20px}
+header small{font-variant-numeric:tabular-nums;color:var(--muted)}
+main{padding:clamp(20px,4vw,38px);border-radius:22px;background:white;box-shadow:0 8px 38px #113f3509;border:1px solid var(--line)}
+h1,h2{margin:0;line-height:1.4}
+h1{font-size:clamp(25px,4vw,32px)}
+h2{font-size:19px}
+p{margin:6px 0 0;color:var(--muted)}
+a{color:var(--green);text-underline-offset:.25em}
+a:focus-visible,button:focus-visible{outline:3px solid #d48320;outline-offset:3px}
+.editions{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:24px 0 14px}
+.editions section{display:flex;flex-direction:column;gap:10px}
+.editions p{flex:1;margin:0 0 3px;font-size:15px}
+.download{gap:8px;border:1px solid #acd0c8;background:#f5faf8;border-radius:12px;padding:12px 16px;text-decoration:none}
+.download:hover{background:#e1f2ec;border-color:var(--green)}
+.download span{display:grid}
+.download strong{font-size:17px}
+.download small{font-size:14px}
+.download svg{margin-left:auto;width:22px;flex:none}
+.instructions{margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
+.instructions h2{font-size:17px}
+.command{gap:12px;justify-content:space-between;margin:10px 0;padding:10px 14px;border:1px solid var(--line);background:#f7faf9;border-radius:12px}
+#phrase{user-select:all}
+button{background:white;color:var(--green);font:inherit;font-weight:600;white-space:nowrap;cursor:pointer;border:1px solid #acd0c8;padding:6px 14px;border-radius:9px}
+button:hover{background:#e1f2ec}
+.note,footer{font-size:14px;color:var(--muted)}
+footer{margin:16px 4px;gap:10px 16px;justify-content:space-between;flex-wrap:wrap}
+footer a{white-space:nowrap}
+@media(max-width:690px){body{padding:0 12px}.editions{grid-template-columns:1fr;gap:22px}.command{align-items:flex-start;flex-direction:column}.download{padding:10px 12px}}
+</style>
+</head>
+<body>
+<header><span>
+<svg width="40" height="40" viewBox="0 0 128 128" aria-hidden="true"><rect width="128" height="128" rx="30" fill="#066b60"/><path d="M28 22h47l20 19v59a7 7 0 0 1-7 7H28z" fill="#fff"/><path d="M75 22v20h20" fill="#adddd2"/><path d="M41 45h21M41 60h36M41 75h20" fill="none" stroke="#167369" stroke-width="6" stroke-linecap="round"/><circle cx="89" cy="88" r="24" fill="#c5f5de"/><path d="m77 88 8 8 16-17" fill="none" stroke="#066b60" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+鹰谷记录</span><small id="tag">v2.0.0</small></header>
+<main>
+<h1>选一个版本下载</h1>
+<p>你拿到的是源码包，无需编译。已用 WorkBuddy 就选插件，其他情况选独立版。</p>
+<div class="editions">
+<section aria-labelledby="plugin">
+<h2 id="plugin">WorkBuddy 插件</h2>
+<p>请先安装并登录 WorkBuddy。插件使用 WorkBuddy 的 AI，无需另填 API Key。</p>
+<a class="download" href="https://github.com/Louisalpha/eln_connector/releases/download/v2.0.0/InELN-WorkBuddy-Windows-x64.exe" aria-label="下载 Windows x64 版 WorkBuddy 插件安装器">
+<span><strong>Windows x64</strong><small>双击下载的 .exe 安装</small></span>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13m-6-6 6 6 6-6M4 17v4h16v-4"/></svg></a>
+<a class="download" href="https://github.com/Louisalpha/eln_connector/releases/download/v2.0.0/InELN-WorkBuddy-macOS.zip" aria-label="下载 macOS 版 WorkBuddy 插件安装器">
+<span><strong>macOS 13.5+</strong><small>解压后打开「安装鹰谷记录.app」</small></span>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13m-6-6 6 6 6-6M4 17v4h16v-4"/></svg></a>
+</section>
+<section aria-labelledby="desktop">
+<h2 id="desktop">独立版</h2>
+<p>无需 WorkBuddy。可直接在本机预览，使用 AI 整理时需填写自己的 API Key。</p>
+<a class="download" href="https://github.com/Louisalpha/eln_connector/releases/download/v2.0.0/InELN-Windows-x64.zip" aria-label="下载 Windows x64 独立版">
+<span><strong>Windows x64</strong><small>解压后打开「鹰谷记录.exe」</small></span>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13m-6-6 6 6 6-6M4 17v4h16v-4"/></svg></a>
+<a class="download" href="https://github.com/Louisalpha/eln_connector/releases/download/v2.0.0/InELN-macOS.zip" aria-label="下载 macOS 独立版">
+<span><strong>macOS 13.5+</strong><small>解压后打开「鹰谷记录.app」</small></span>
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v13m-6-6 6 6 6-6M4 17v4h16v-4"/></svg></a>
+</section>
+</div>
+<p class="note">两个 Mac 包均支持 Apple 芯片和 Intel，尚未在 Mac 真机验证。</p>
+<section class="instructions" aria-labelledby="start">
+<h2 id="start">插件安装后，在 WorkBuddy 新对话里发送</h2>
+<div class="command"><span id="phrase">请调用「鹰谷记录」插件，用侧栏打开鹰谷待审。</span><button id="copy" type="button" aria-live="polite" hidden>复制指令</button></div>
+<p class="note">首次连接请按提示确认。若没有打开侧栏，点「＋ → 插件 → 鹰谷记录」再试。</p>
+</section>
+</main>
+<footer><span>安装包未做发行签名，Mac 版未经公证。若系统拦截，请向分发者索取获准版本。</span><a id="releases" href="https://github.com/Louisalpha/eln_connector/releases/tag/v2.0.0">发布说明 ↗</a></footer>
+<script>
+'use strict';
+const button=document.getElementById('copy');
+const phrase=document.getElementById('phrase');
+button.hidden=false;
+button.addEventListener('click',async()=>{
+  try{
+    await navigator.clipboard.writeText(phrase.textContent);
+    button.textContent='已复制';
+    setTimeout(()=>{button.textContent='复制指令';},2000);
+  }catch{
+    const range=document.createRange();
+    range.selectNodeContents(phrase);
+    const selection=getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    button.textContent=/^mac/i.test(navigator.platform)?'按 ⌘C 复制':'按 Ctrl+C 复制';
+  }
+});
+</script>
+</body>
+</html>

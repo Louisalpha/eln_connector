@@ -5,8 +5,11 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { parseHtml } from '../src/ineln-view.mjs';
 
-const [page, script] = await Promise.all(['index.html', 'app.js'].map(name =>
+const [page, appScript, imageScript,libraryScript,networkScript,attachmentScript,streamScript,appendScript] = await Promise.all(['index.html', 'app.js', 'image-panel.js','library-panel.js','network-ai.js','attachment-panel.js','review-stream.js','append-panel.js'].map(name =>
   readFile(new URL('../ui/' + name, import.meta.url), 'utf8')));
+// Run all of the browser modules in the fixture's DOM context.
+const sources={'image-panel':imageScript,'library-panel':libraryScript,'network-ai':networkScript,'attachment-panel':attachmentScript,'review-stream':streamScript,'append-panel':appendScript};
+const script=appScript.replace(/^import .* from '\.\/([\w-]+)\.js';/gm,(_,key)=>sources[key].replace(/^export /gm,''));
 
 // A local DOM for this page's controls. Drive their actual handlers, including input bubbling.
 class Element {
@@ -90,7 +93,7 @@ function elementTree(node) {
   }
   return element;
 }
-function workspace(mockFetch, state = {current:false}) {
+function workspace(mockFetch, state = {current:false}, {enableApi=true}={}) {
   const document = elementTree(parseHtml(page));
   document.body = document.querySelector('body');
   const downloads = [], blobs = new Map(), revoked = [];
@@ -136,7 +139,10 @@ function workspace(mockFetch, state = {current:false}) {
   };
   runInNewContext(script, {document, fetch, URL:PageURL, Blob, location:{href:'http://127.0.0.1/?token=synthetic-local-token'},
     scrollTo() {}, setInterval, clearInterval, clearTimeout, setTimeout, TextDecoderStream, AbortController}, {filename:'ui/app.js'});
-  get('aiKey').value='fictional-key';
+  if(enableApi) {
+    get('aiKey').value='fictional-key';
+    get('useCustomApi').onclick();
+  }
   return {get, document, calls, downloads, revoked};
 }
 async function until(check) {
@@ -318,6 +324,88 @@ const paperBlocks = {
   resultsBlocks:[{id:'R1',kind:'paragraph',text:'末端齐平。'}]
 };
 const answerStream = event => new Response(JSON.stringify({type:'done',...event}) + '\n');
+
+test('restored handwritten records ask about missing units, recheck text alone and require sign-off', async()=>{
+  const text='结果\nA 12.40 mm\nB 15.60',page='data:image/jpeg;base64,eA==';
+  const record={id:'pic',version:1,count:1,history:[],text,understanding:'纸卡读数',
+    questions:[{id:1,quote:'B 15.60',question:'单位是什么？'}]};
+  const final={...record,version:2,questions:[],text:text+' mm',history:[
+    {kind:'answer',quote:'B 15.60',question:'单位是什么？',answer:'mm'}]};
+  const {get,calls}=workspace(async (url,body,options)=>{
+    if (url==='/api/images/pages') {
+      assert.equal(options.headers['X-Picture-Id'],'pic');
+      return Response.json({pages:[page]});
+    }
+    if (url==='/api/images/check') {
+      assert.equal(body.shareText,true);
+      assert.deepEqual(body.responses,[{id:1,kind:'answer',answer:'mm'}]);
+      assert.doesNotMatch(JSON.stringify(body),/base64|pages|image_url/);
+      return Response.json({imageReview:final});
+    }
+    if (url==='/api/images/confirm') {
+      assert.deepEqual(body,{id:record.id,version:2,text:final.text,confirmed:true});
+      return Response.json({current:true,revision:1,name:'图片记录',sourceId:'photo',bundle:paperBundle,blocks:paperBlocks,pictures:final});
+    }
+    assert.fail(url);
+  },{current:false,imageReview:record});
+  await until(()=>get('photoQuestions').children.length===1);
+  assert.equal(get('photoImg').src,page);
+  assert.match(get('photoQuestions').text,/自选 API · 「B 15.60」/);
+  assert.equal(get('photoDone').hidden,true);
+  assert.equal(get('fileTab').disabled,true);
+  get('aiKey').value='fictional-key';
+  await get('photoAi').click();
+  assert.match(get('message').textContent,/逐项回答/);
+  assert.equal(get('photoApply').hidden,false);
+  assert.equal(calls.some(c=>c.url==='/api/images/check'),false);
+  get('photoQuestions').querySelector('input').input('mm');
+  await get('photoAi').click();
+  assert.equal(get('photoText').value,final.text);
+  assert.equal(get('photoDone').hidden,false);
+  assert.equal(get('photoApply').disabled,true);
+  assert.equal(get('photoAi').disabled,true);
+  get('photoVerified').checked=true;get('photoVerified').onchange();
+  assert.equal(get('photoApply').disabled,false);
+  get('photoText').input(final.text);
+  assert.equal(get('photoVerified').checked,false);
+  get('photoVerified').checked=true;get('photoVerified').onchange();
+  await get('photoApply').click();
+  assert.equal(get('step2').hidden,false);
+  assert.equal(get('pictureCopyText').textContent,final.text);
+  assert.equal(get('attachWord').checked,false);
+  assert.equal(calls.some(c=>/publish|organize|preview-target/.test(c.url)),false);
+});
+
+test('image-only mode does not offer a local reader and explicitly allows retaining an unknown value',async()=>{
+  const text='X 12.00',record={id:'original',count:1,version:1,text,history:[],questions:[
+    {id:1,question:'单位是什么？',quote:text,check:true}]};
+  const {get,calls}=workspace(async (url,body)=>{
+    if (url==='/api/images/pages') return Response.json({pages:['data:image/png;base64,eA==']});
+    if (url==='/api/images/check') {
+      assert.equal(body.shareText,false);
+      assert.equal(body.ai,undefined);
+      assert.deepEqual(body.responses,[{id:1,kind:'unknown'}]);
+      return Response.json({imageReview:{...record,questions:[],version:2}});
+    }
+    assert.fail(url);
+  },{current:false,imageReview:record});
+  await until(()=>get('photoQuestions').children.length===1);
+  assert.equal(get('normalActions').hidden,true);
+  assert.match(get('photoQuestions').text,/文字检查 · 「X 12.00」/);
+  get('aiKey').value='';
+  await get('photoAi').click();
+  assert.match(get('message').textContent,/API Key/);
+  assert.equal(get('networkSettings').open,true);
+  assert.equal(get('settings').open,true);
+  get('closeSettings').click();
+  assert.doesNotMatch(get('message').textContent,/仅本机预览/);
+  const keep=get('photoQuestions').querySelectorAll('button').find(el=>el.textContent.includes('保留原文'));
+  await keep.click();
+  await get('photoApply').click();
+  assert.equal(get('photoDone').hidden,false);
+  assert.equal(get('photoText').value,text);
+  assert.equal(calls.filter(c=>c.url==='/api/images/check').length,1);
+});
 
 test('preview paints text, merged cells and manifest images as page content', async () => {
   const inline = 'data:image/png;base64,YQ==';
@@ -590,24 +678,77 @@ test('publish forwards snapshot revision, skips duplicates by default and distin
   }
 });
 
-test('only campus endpoints are presented and model selection stays unfiltered across refreshes',async()=>{
+test('manual addresses and model IDs remain editable next to their suggestions across refreshes',async()=>{
   const ids=['deepseek-v4-flash','glm-5.3-flash','fictional-provider'];
   const {get}=workspace(async(url,body)=>{
     assert.equal(url,'/api/models');
     assert.equal(body.ai.apiKey,'fictional-key');
     return Response.json({models:ids});
   });
-  assert.equal(get('aiModel').tag,'select');
-  assert.deepEqual(get('aiBase').children.map(el=>el.value),[
-    'http://console.cfff.fudan.edu.cn/token/v1','https://console.cfff.fudan.edu.cn/token/v1']);
+  assert.equal(get('aiModel').tag,'input');
+  assert.equal(get('aiBase').tag,'input');
+  assert.equal(get('aiVisionModel').attrs.list,'apiModels');
+  assert.deepEqual(get('apiAddresses').children.map(el=>el.value),[
+    'https://console.cfff.fudan.edu.cn/token/v1','http://console.cfff.fudan.edu.cn/token/v1']);
   await get('models').onclick();
   assert.equal(get('aiModel').value,'');
-  assert.deepEqual(get('aiModel').children.map(el=>el.value),['',...ids]);
+  assert.deepEqual(get('apiModels').children.map(el=>el.value),ids);
   get('aiModel').value='glm-5.3-flash';
   await get('models').onclick();
   assert.equal(get('aiModel').value,'glm-5.3-flash');
-  assert.deepEqual(get('aiModel').children.map(el=>el.value),['',...ids]);
+  assert.deepEqual(get('apiModels').children.map(el=>el.value),ids);
   assert.doesNotMatch(page,/modelList|routingOnly|127\.0\.0\.1|localhost/);
+});
+
+test('opening API settings reads only local suggestions and ignores old model replies after switching addresses',async()=>{
+  for(const success of [true,false]) {
+    const delayed=Promise.withResolvers();
+    const source='https://old.invalid/v1';
+    const {get,calls}=workspace(async(url,body)=>{
+      if(url==='/api/ai-allowlist')return Response.json({allowedBaseUrls:[source]});
+      assert.equal(url,'/api/models');
+      assert.deepEqual(body,{ai:{provider:'external',enabled:true,baseUrl:source,apiKey:'fictional-old',model:'',visionModel:''}});
+      return delayed.promise;
+    },{current:false},{enableApi:false});
+    get('openSettings').click();
+    get('networkSettings').open=true;
+    await get('networkSettings').ontoggle();
+    assert.equal(get('apiAddresses').children.at(-1).value,source);
+    assert.deepEqual(calls.filter(call=>call.url==='/api/ai-allowlist'),
+      [{url:'/api/ai-allowlist',method:'GET',body:undefined}]);
+    get('aiBase').input(source);
+    get('aiKey').input('fictional-old');
+    assert.equal(calls.some(call=>call.url==='/api/models'),false);
+    const listing=get('models').click();
+    await until(()=>calls.some(call=>call.url==='/api/models'));
+    get('aiBase').input('https://new.invalid/v1');
+    get('aiKey').input('fictional-new');
+    get('aiModel').input('new-model');
+    delayed.resolve(success?Response.json({models:['stale-model']}):Response.json({error:'stale-error'},{status:400}));
+    await listing;
+    assert.equal(get('apiModels').children.length,0);
+    assert.equal(get('aiModel').value,'new-model');
+    assert.equal(get('aiKey').value,'fictional-new');
+    assert.doesNotMatch(get('apiNotice').textContent,/stale|已读取/);
+    assert.equal(get('useCustomApi').attrs['aria-pressed'],'false');
+  }
+});
+
+test('opening a paused document and explicitly enabling a stored API never starts processing without a new request',async()=>{
+  const baseUrl='https://console.cfff.fudan.edu.cn/token/v1';
+  const {get,calls}=workspace(async()=>assert.fail('unexpected service request'),{current:true,
+    name:'纸卡.txt',revision:1,bundle:paperBundle,blocks:paperBlocks,keyStatus:{saved:true,baseUrl,model:'glm-5.3-flash'}},
+    {enableApi:false});
+  await until(()=>get('document').text);
+  await get('retryAi').click();
+  assert.equal(get('settings').open,true);
+  assert.equal(get('networkSettings').open,true);
+  assert.match(get('apiNotice').textContent,/启用自选 API/);
+  assert.equal(get('aiKey').value,'');
+  await get('useCustomApi').click();
+  assert.equal(get('settings').open,false);
+  assert.equal(get('useCustomApi').attrs['aria-pressed'],'true');
+  assert.deepEqual(calls.map(item=>item.url),['/api/credentials/status','/api/ai-key/status','/api/workbench']);
 });
 
 test('a remembered key never returns to the field and stays bound to its exact campus address',async()=>{
@@ -618,8 +759,10 @@ test('a remembered key never returns to the field and stays bound to its exact c
     assert.equal(body.ai.useSavedKey,true);
     assert.ok(!('apiKey' in body.ai));
     return Response.json({models:['glm-5.3-flash']});
-  },{current:false,keyStatus:{saved:true,baseUrl,model:'glm-5.3-flash'}});
+  },{current:false,keyStatus:{saved:true,baseUrl,model:'glm-5.3-flash'}},{enableApi:false});
   await until(()=>!get('storedKey').hidden);
+  assert.equal(get('useCustomApi').attrs['aria-pressed'],'false');
+  assert.equal(calls.some(call=>call.url==='/api/models'),false);
   assert.equal(get('aiKey').value,'');
   assert.equal(get('aiModel').value,'glm-5.3-flash');
   await get('models').onclick();
@@ -684,6 +827,27 @@ test('skill, general guidance and bounded tool descriptions are accessible toget
   select('agent');
   assert.equal(get('agentRules').value,'暂未应用的通用规则');
   assert.equal(get('ruleOptions').hidden,false);
+});
+
+test('a restored partial record stays flagged on both steps without promising an unavailable batch resume',async()=>{
+  const state={current:true,name:'纸卡.txt',revision:2,bundle:paperBundle,blocks:paperBlocks,incomplete:true,resume:null,canUndo:true};
+  const {get,document}=workspace(async url=>{
+    assert.equal(url,'/api/bundle/undo');
+    return Response.json({...state,incomplete:false,revision:3,canUndo:false});
+  },state);
+  await until(()=>!get('step2').hidden);
+  assert.equal(get('partialReview').hidden,false);
+  assert.match(get('partialReview').textContent,/待核对/);
+  assert.equal(get('resumeRow').hidden,true);
+  await document.querySelector('[data-step="3"]').click();
+  assert.equal(get('step3').hidden,false);
+  assert.equal(get('publishProgressNote').hidden,false);
+  assert.match(get('publishProgressNote').textContent,/待核对/);
+  await get('backToReview').click();
+  assert.equal(get('partialReview').hidden,false);
+  await get('undo').click();
+  assert.equal(get('partialReview').hidden,true);
+  assert.equal(get('publishProgressNote').hidden,true);
 });
 
 test('when a browser tab reloads, a paused batch restores its model and instructions without echoing its key',async()=>{

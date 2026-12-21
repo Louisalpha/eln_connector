@@ -1,3 +1,4 @@
+import { appVersion as currentVersion } from './app-version.mjs';
 // Log text comes from this catalogue. A regex cannot distinguish ordinary prose
 // from an unpublished experiment, a filename, or an identifier used as a key.
 const messages = Object.freeze({
@@ -26,14 +27,19 @@ const levels = new Set(['info','warn','error']);
 const routes = new Set([
   ...('workbench workbench/reset logs import import-text template template/clear attachment attachment/remove agent-rules ai-allowlist ' +
       'credentials/status credentials/save credentials/clear ai-key/status ai-key/save ai-key/clear models organize organize-stream organize/cancel ' +
-      'ai/chat-stream publish preview-target blocks/move blocks/edit bundle/undo auth/test mfa mfa/resend').split(' ').map(s => '/api/'+s),
+      'ai/chat-stream publish preview-target blocks/move blocks/edit bundle/undo auth/test mfa mfa/resend ' +
+      'images/read images/check images/confirm images/discard images/pages images/example images/reread '+
+      'library/list library/scan library/open library/save library/photos library/history library/prepare library/export '+
+      'library/photo-copy library/compare library/reference library/baseline library/backup library/folder library/fork library/acknowledge '+
+      'library/plan library/books library/deliver library/arm library/disarm library/supplement library/copy library/work-copy '+
+      'append/status append/add append/remove append/preview append/confirm append/acknowledge append/cancel').split(' ').map(s => '/api/'+s),
   ...('unknown site/is-login experiment/view-exp experiment/reload-module experiment/add-module ' +
       'experiment/save-module experiment/save-experiment upload/ue-editor-img-upload upload/upload-file ' +
       'selection/get-book-list-template experiment/get-exp-id-by-exp-num experiment/get-exp-id-by-page ' +
       'experiment-list/my experiment-list/book experiment/new-exp upload/create-log upload/merge-chunks upload/verify-file').split(' '),
 ]);
 const extensions = new Set('other .docx .doc .pdf .txt .md .png .jpg .jpeg .gif .bmp .tif .tiff .webp .svg .csv .tsv .xlsx .xls .pptx .zip .json'.split(' '));
-const operations = new Set(['models','polish','structure','chat']);
+const operations = new Set(['models','polish','structure','chat','image']);
 const aiReasons = new Set(['QUOTA','RATE_LIMIT','CONTEXT_LIMIT','TEMPERATURE','STREAM','EFFORT','TOOLS','FILTERED','BAD_REQUEST',
   'OUTPUT_LIMIT','AUTH','INVALID_MODEL','UPSTREAM','INCOMPLETE_STREAM','NETWORK','TIMEOUT','INFERENCE',
   'INVALID_STRUCTURE','EMPTY_BODY','AI_ERROR']);
@@ -97,7 +103,7 @@ export function emitLog(onLog, level, event, meta) {
   } catch { /* The application does not depend on a diagnostic consumer. */ }
 }
 
-export function createRuntimeLogger({maxEntries = 2000, appVersion = '1.1.0', nodeVersion = process.version,
+export function createRuntimeLogger({maxEntries = 2000, appVersion = currentVersion, nodeVersion = process.version,
   platform = process.platform, extraSensitiveValues = []} = {}) {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 0 || maxEntries > 0xffffffff) throw new RangeError('日志容量必须是非负整数。');
   const secrets = new Set();

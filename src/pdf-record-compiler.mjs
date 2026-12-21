@@ -301,7 +301,10 @@ function openPdf(bytes, notes) {
 }
 
 const utf16 = new TextDecoder('utf-16be');
-const ansi = new TextDecoder('windows-1252');
+// Some Node 24 builds decode windows-1252 as Latin-1. A PDF font maps
+// one byte at a time, so keep the C1 range deterministic across runtimes.
+const winAnsi = '€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ';
+const ansiGlyph = byte => winAnsi[byte - 0x80] ?? String.fromCharCode(byte);
 const docSpecial = new Map([
   ...Array.from('˘ˇˆ˙˝˛˚˜', (s,i) => [i+24,s]),
   ...Array.from('•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž', (s,i) => [i+128,s]),
@@ -446,7 +449,7 @@ function fontCodec(font, resolve, notes) {
         glyph = '\uFFFD';
       } else {
         const b = bytes.subarray(i,i+1);
-        glyph = differences.get(b[0]) ?? (base === '/PDFDocEncoding' ? docString(b) : ansi.decode(b));
+        glyph = differences.get(b[0]) ?? (base === '/PDFDocEncoding' ? docString(b) : ansiGlyph(b[0]));
         if (glyph.includes('\uFFFD')) notes.add('部分 PDF 字形缺少 Unicode 映射，已标出替代字符，请对照原件。');
       }
       const code = bytes.readUIntBE(i,n);
@@ -696,11 +699,11 @@ const esc = value => String(value).replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&l
 import { bySection, lineRole, readingOrder, renderSections, sectionHeading } from './record-sections.mjs';
 const resultLine = /^(?:实验)?结果(?:与讨论|分析)?[:：]|观察到|可见|测得|(?:洗脱峰|出峰)(?:位于|出现|为|在|[:：]|\s*\d)|(?:纯度|收率)(?:为|约|[:：]|\s*\d)|(?:SDS-PAGE|Western|电泳|蛋白浓度).*(?:显示|可见|测得|为|[:：]|\d)/i;
 const plannedLine = /(?:拟|准备|计划|用于|以便|待|将要|预计|预期)(?:进一步)?(?:观察|测|检测|确认|记录|分析)|观察(?:有无|是否)|(?:能否|是否)(?:观察到|可见|检测到)/;
-function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {}) {
+function record(fileName, media, notes, {imageUrlMap,localMediaReferences,fromPicture,resultsOnly} = {}) {
   const metadata = {title:path.parse(fileName).name,keywords:'',researcher:'',startDate:'',endDate:''};
   const materialsRows = [], output = bySection(()=>[]), order=[];
   const rowsByName = new Map();
-  let section = 'procedure', last = section, materialTitle;
+  let section = resultsOnly?'results':'procedure', last = section, materialTitle;
   function emit(html) { output[last].push(html);order.push(last); }
   function consumeInventoryTitle() {
     if (materialTitle && output[last].at(-1)===materialTitle) { output[last].pop();order.pop(); }
@@ -758,7 +761,7 @@ function record(fileName, media, notes, {imageUrlMap,localMediaReferences} = {})
           return;
         }
       }
-      const {html,warnings} = renderTable({columns,rows:cells.slice(1),defaultEmptyHeader:'Components',shortRowMode:'colspan',allowEmptyHeaders:true});
+      const {html,warnings} = renderTable({columns,rows:cells.slice(1),defaultEmptyHeader:fromPicture?'':'Components',shortRowMode:'colspan',allowEmptyHeaders:true});
       for (const warning of warnings) notes.add(warning);
       emit(html);
     },
@@ -827,21 +830,26 @@ export function compilePdfBuffer(bytes, {fileName='record.pdf',imageUrlMap={},lo
   return rec.finish();
 }
 
-export function compileTextBuffer(text, {fileName='实验记录.txt', titlePlaceholder=false} = {}) {
+export function compileTextBuffer(text, {fileName='实验记录.txt', titlePlaceholder=false,fromPicture=false,resultsOnly=false} = {}) {
   if (typeof text !== 'string') text = new TextDecoder('utf-8',{fatal:true}).decode(text);
   text = text.replace(/^\uFEFF/,'');
   if (!text.trim()) throw new Error('文本记录为空。');
   if (text.length > 16*1024*1024) throw new Error('文本记录过大。');
-  const rec = record(fileName,[],new Set());
+  const rec = record(fileName,[],new Set(),{fromPicture,resultsOnly});
   let titled=false;
   const lines = text.split(/\r\n?|\n/);
   const cells = line => line.trim().replace(/^\||\|$/g,'').split('|').map(s=>s.trim());
   for (let index=0;index<lines.length;index++) {
     const line = lines[index].trim();
     if (!line) continue;
-    if (line.includes('|') && lines[index+1]?.includes('|') && cells(lines[index+1]).every(c=>/^:?-{3,}:?$/.test(c))) {
+    const divider = line.includes('|') && lines[index+1]?.includes('|') && cells(lines[index+1]).every(c=>/^:?-{3,}:?$/.test(c));
+    // Some vision models omit the Markdown separator. Do not consume the first
+    // data row as a delimiter, and only recognize explicitly delimited rows.
+    const pictureTable=fromPicture && /^\|.+\|$/.test(line) && /^\|.+\|$/.test(lines[index+1]?.trim()) &&
+      cells(line).length>1 && cells(line).length===cells(lines[index+1]).length;
+    if (divider || pictureTable) {
       const table = [cells(line)];
-      index++;
+      if (divider) index++;
       while (index+1 < lines.length && lines[index+1].includes('|')) table.push(cells(lines[++index]));
       if (table.length > 1) rec.table(table);
       else rec.line(line);

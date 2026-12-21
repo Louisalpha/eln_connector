@@ -125,7 +125,7 @@ export function recordId(value) {
   throw new Error('An explicit experiment identifier is required.');
 }
 
-function acknowledgedFields(result) {
+function acknowledgedFields(result, mergePoll = false) {
   let acknowledged = false;
   for (const key of ['success', 'ok']) {
     if (!Object.hasOwn(result, key)) continue;
@@ -141,10 +141,30 @@ function acknowledgedFields(result) {
     acknowledged = true;
   }
   if (Object.hasOwn(result, 'status')) {
-    if (['success', 'ok', 1, '1', 200, '200', true].includes(result.status)) acknowledged = true;
+    const accepted = mergePoll ? [3, '3', 4, '4'] : ['success', 'ok', 1, '1', 200, '200', true];
+    if (accepted.includes(result.status)) acknowledged = true;
     else throw new Error('Unrecognized or unsuccessful inELN response status.');
   }
   return acknowledged;
+}
+
+// A status envelope and a nested write result can contradict each other.
+// Share rejection checks between document saves and attachment transfers.
+export function checkWriteResult(part, {mergePoll = false} = {}) {
+  let acknowledged = acknowledgedFields(part, mergePoll);
+  for (const [key, accepted] of [
+    ['state', ['SUCCESS', 'success', 'ok', 1, '1', true]],
+    ['result', [true, 1, '1', 'true', 'success', 'ok']],
+  ]) {
+    if (!Object.hasOwn(part, key)) continue;
+    if (!accepted.includes(part[key])) throw new Error('inELN rejected the draft save.');
+    acknowledged = true;
+  }
+  const messages = [part.message, part.msg, part.info, part.data].filter(value => typeof value === 'string' && value.trim());
+  if (messages.some(msg => /fail|error|reject|denied|forbidden|locked|invalid|unsuccess|not (?:saved|uploaded)|失败|错误|异常|未(?:能|成功|保存)|不成功|拒绝|(?:无|没有)权限|锁定|不允许|禁止/i.test(msg)) ||
+      [part.errmsg, part.error_message, part.errorMessage, part.errorMsg].some(msg => typeof msg === 'string' && msg.trim()) ||
+      [part.errcode, part.error_code, part.errorCode, part.errCode].some(code => code != null && ![0,'0'].includes(code))) throw new Error('inELN rejected the draft save.');
+  return {acknowledged, messages};
 }
 
 function checkBusiness(result, saving, finalDraft = false, expId) {
@@ -153,25 +173,14 @@ function checkBusiness(result, saving, finalDraft = false, expId) {
     if (finalDraft && ![false, 0, '0'].includes(result)) throw new DraftSaveUnconfirmedError();
     throw new Error('Unrecognized or unsuccessful inELN response.');
   }
-  let acknowledged = acknowledgedFields(result);
+  let acknowledged = !finalDraft && acknowledgedFields(result);
   if (finalDraft) {
     if (expId != null && !receiptMatchesRecord(result, expId)) throw new Error('Unexpected record in save receipt.');
     if ([false,0,'0'].includes(result.data)) throw new Error('inELN rejected the draft save.');
     let identified = false, ambiguousMessage = false;
     for (const part of [result, result.data].filter(isObject)) {
-      if (part !== result && acknowledgedFields(part)) acknowledged = true;
-      for (const [key, accepted] of [
-        ['state', ['SUCCESS', 'success', 'ok', 1, '1', true]],
-        ['result', [true, 1, '1', 'true', 'success', 'ok']],
-      ]) {
-        if (!Object.hasOwn(part, key)) continue;
-        if (!accepted.includes(part[key])) throw new Error('inELN rejected the draft save.');
-        acknowledged = true;
-      }
-      const messages = [part.message, part.msg, part.info, part.data].filter(value => typeof value === 'string' && value.trim());
-      if (messages.some(msg => /fail|error|reject|denied|forbidden|locked|invalid|unsuccess|not saved|失败|错误|异常|未(?:能|成功|保存)|不成功|拒绝|(?:无|没有)权限|锁定|不允许|禁止/i.test(msg)) ||
-          [part.errmsg, part.error_message, part.errorMessage, part.errorMsg].some(msg => typeof msg === 'string' && msg.trim()) ||
-          [part.errcode, part.error_code, part.errorCode, part.errCode].some(code => code != null && ![0,'0'].includes(code))) throw new Error('inELN rejected the draft save.');
+      const {acknowledged: accepted, messages} = checkWriteResult(part);
+      if (accepted) acknowledged = true;
       if (messages.some(msg => /保存成功/.test(msg))) acknowledged = true;
       if ([part.message, part.msg, part.info].some(msg => typeof msg === 'string' && msg.trim() &&
           !/成功|已保存|已完成|\b(?:saved|ok|completed|success(?:ful(?:ly)?)?)\b/i.test(msg))) ambiguousMessage = true;

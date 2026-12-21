@@ -3,7 +3,10 @@ import { test } from 'node:test';
 import http from 'node:http';
 import path from 'node:path';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { loadSessionStores } from '../src/credential-store.mjs';
+import { cleanPages } from '../src/image-pages.mjs';
+import { mkdtemp, mkdir, readFile, readdir, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { openWorkbench, reviewIssues, startGuiServer } from '../src/local-gui-server.mjs';
@@ -48,6 +51,216 @@ async function gui(t, options = {}) {
 const credentials = {account:'mock-gui-account', password:'mock-gui-password'};
 const edit = {title:'本机合成标题',keywords:'fixture',rows:[['A','B','C','D','E','F']],
   target:{type:'number',value:'DEMO0001-001'},attachmentIds:[],attachDocx:false};
+
+const photoData='data:image/png;base64,'+await readFile(new URL('../examples/synthetic-photo.png',import.meta.url),'base64');
+const photoText='标题：纸条备份\n目的：比较纸条长度。\n材料：纸条、直尺\n操作：对齐刻度，分别读数。\n结果\nA 12.40 mm\nB 15.60';
+const photoAi={enabled:true,campusOnly:true,baseUrl:'http://console.cfff.fudan.edu.cn/token/v1',model:'deepseek-v4-flash',apiKey:'fictional-image-key'};
+const pictureRef=r=>({id:r.id,version:r.version,text:r.text});
+const answerUnit=[{id:1,kind:'answer',answer:'mm'}];
+
+const visionInput={mode:'vision',pages:[photoData],shareImages:true,ai:photoAi};
+const photoFactory=()=>({reviewImage:async()=>({text:photoText,questions:[{quote:'B 15.60',question:'B 的单位是什么？'}]})});
+
+test('unconfirmed images hold the previous draft, block stale writes and restore a pending review on refresh',async t=>{
+  let remote=0;
+  const {api,ok,headers,origin}=await gui(t,{aiFactory:photoFactory,publish:()=>{remote++;}});
+  const get=(route,extra={})=>fetch(origin+'/api/'+route,{headers:{...headers,...extra}});
+  const previous=await ok('import-text',{text:'原先的纸片记录'});
+  assert.equal((await fetch(origin+'/api/images/example')).status,403);
+  const example=await readFile(new URL('../examples/synthetic-handwriting.png',import.meta.url),'base64');
+  assert.ok((await (await get('images/example')).json()).page==='data:image/png;base64,'+example);
+  const {imageReview:r}=await ok('images/read',visionInput);
+  assert.equal(r.questions.length,1);
+  assert.equal(r.text,photoText);
+  assert.equal(r.pages,undefined);
+  const workbench=await (await get('workbench')).json();
+  assert.equal(workbench.current,false);
+  assert.deepEqual(workbench.imageReview,r);
+  assert.equal((await get('images/pages')).status,409);
+  assert.equal((await fetch(origin+'/api/images/pages',{headers:{'x-picture-id':r.id}})).status,403);
+  const privateCopy=await get('images/pages',{'x-picture-id':r.id});
+  assert.equal(privateCopy.headers.get('cache-control'),'no-store');
+  assert.deepEqual((await privateCopy.json()).pages,cleanPages([photoData]));
+  for (const route of ['publish','preview-target','mfa','import-text','workbench/reset','organize-stream']) {
+    assert.equal((await api(route,{...edit,revision:previous.revision})).status,409);
+  }
+  assert.equal((await api('images/confirm',{...pictureRef(r),confirmed:true})).status,409);
+  const discard=await ok('images/discard',pictureRef(r));
+  assert.equal(discard.sourceId,previous.sourceId);
+  assert.equal((await get('images/pages',{'x-picture-id':r.id})).status,409);
+  assert.equal(remote,0);
+});
+
+test('vision requires scoped permission, tracks revisions and follows up with text only',async t=>{
+  const calls=[];
+  const {api,ok,origin,headers}=await gui(t,{
+    aiFactory:()=>({reviewImage:async input=>{
+      calls.push(input);
+      if (calls.length===1) return {text:photoText,questions:[{quote:'B 15.60',question:'这个读数的单位是什么？'}],understanding:'纸条长度。'};
+      if (calls.length===2) return {text:'不允许改写 999',questions:[{quote:'同前',question:'“同前”指的是哪一组？'}]};
+      return {questions:[],understanding:'已经补充。'};
+    }}),
+  });
+  const input={mode:'vision',pages:[photoData,photoData],ai:photoAi,notes:'虚构说明'};
+  for (const bad of [input,{...input,mode:'local',shareImages:true},{...input,shareImages:true,ai:{...photoAi,campusOnly:false}},
+    {...input,shareImages:true,ai:{...photoAi,baseUrl:'https://not-the-campus.invalid/v1'}},
+    {...input,shareImages:true,pages:['https://external.invalid/a.png']}]) {
+    assert.equal((await api('images/read',bad)).status,400);
+  }
+  assert.equal(calls.length,0);
+  const {imageReview:r}=await ok('images/read',{...input,shareImages:true});
+  assert.equal((await api('images/read',{...input,mode:'local'})).status,409);
+  assert.equal(calls[0].pages.length,2);
+  assert.deepEqual(Object.keys(calls[0]).sort(),['notes','pages']);
+  const first={...pictureRef(r),ai:photoAi,shareText:true,responses:[{id:1,kind:'answer',answer:'同前'}]};
+  const {imageReview:next}=await ok('images/check',first);
+  assert.equal(next.text,photoText+'（补充：同前）');
+  assert.equal(next.questions[0].quote,'同前');
+  assert.equal((await api('images/check',first)).status,409);
+  const {imageReview:last}=await ok('images/check',{...pictureRef(next),responses:[{id:1,kind:'answer',answer:'指 A 的 mm'}],ai:photoAi,shareText:true});
+  assert.equal(last.questions.length,0);
+  assert.equal(last.history.length,2);
+  assert.doesNotMatch(JSON.stringify(calls.slice(1)),/base64|15\.68|fictional-image-key|pages|image_url/);
+  assert.equal((await api('images/confirm',pictureRef(last))).status,409);
+  const confirmed=await ok('images/confirm',{...pictureRef(last),confirmed:true});
+  assert.match(confirmed.bundle.resultsHtml,/15\.60（补充：同前）（补充：指 A 的 mm）/);
+  assert.doesNotMatch(JSON.stringify(confirmed.bundle),/999|已经补充|哪一组|虚构说明|base64/);
+  assert.equal((await api('images/confirm',{...pictureRef(last),confirmed:true})).status,409);
+  const logs=await (await fetch(origin+'/api/logs',{headers})).json();
+  assert.doesNotMatch(logs.content,/虚构说明|纸条|15\.60|同前|base64|fictional-image-key|哪一组/);
+  await ok('workbench/reset',{revision:confirmed.revision,sourceId:confirmed.sourceId});
+  assert.equal((await fetch(origin+'/api/images/pages',{headers:{...headers,'x-picture-id':r.id}})).status,409);
+});
+
+test('results-only photos retain a blank corner and every data row without a Markdown divider',async t=>{
+  const source='# 虚构纸卡读数\n\n|  | I240/I220 | I240 |\n| 甲 | 1.13 | 32.10 |\n| 乙 | 1.13 | 44.30 |\n\n记录日期：2024年3月7日';
+  const seen=[];
+  const {ok}=await gui(t,{aiFactory:()=>({reviewImage:async input=>{
+    seen.push(input);
+    return {text:source,questions:[]};
+  }})});
+  const {imageReview:review}=await ok('images/read',{...visionInput,resultsOnly:true});
+  assert.equal(seen[0].resultsOnly,true);
+  assert.equal(seen[0].pages.length,1);
+  assert.equal(review.text,source);
+  assert.equal(review.questions.length,1);
+  assert.equal(review.questions[0].quote,'I240');
+  assert.equal(review.questions[0].offset,review.questions[0].row.lastIndexOf('I240'));
+  const responses=[{id:1,kind:'answer',answer:'纸面亮度，单位为 cd/m²'}];
+  const {imageReview:next}=await ok('images/check',{...pictureRef(review),responses});
+  assert.equal(next.questions.length,0);
+  assert.match(next.text,/\| I240\/I220 \| I240（补充：纸面亮度，单位为 cd\/m²） \|/);
+  const {bundle,pictures}=await ok('images/confirm',{...pictureRef(next),confirmed:true});
+  assert.equal(pictures.original,source);
+  assert.equal(bundle.metadata.title,'虚构纸卡读数');
+  assert.equal(bundle.procedureHtml,'');
+  assert.doesNotMatch(bundle.resultsHtml,/Components/);
+  assert.match(bundle.resultsHtml,/<table[\s\S]+甲[\s\S]+32\.10[\s\S]+乙[\s\S]+44\.30[\s\S]+2024年3月7日/);
+  assert.equal(bundle.resultsHtml.match(/1\.13/g)?.length,2);
+  assert.equal(seen.length,1);
+});
+
+test('photo attachment is explicit, sanitized, read back and skipped on a duplicate save',async t=>{
+  const content=Buffer.from(cleanPages([photoData])[0].split(',')[1],'base64');
+  const tag=createHash('sha256').update(content).digest('hex').slice(0,12);
+  const mock=makeBackupMock(content,'记录图-1-'+tag+'.png');
+  const {ok,api,workRoot}=await gui(t,{
+    aiFactory:photoFactory,
+    sessionFactory:()=>({login:async()=>({authenticated:true})}),
+    publish:opts=>publishDocxHeadless({bundle:opts.bundle,expId,title:opts.title,keywords:opts.keywords,
+      baseUrl:'https://paper.invalid',cookieHeader:dummyValue,fetchImpl:mock.fetchImpl,attachSource:opts.attachSource,
+      extraAttachmentPaths:opts.extraAttachmentPaths,verify:true,previewOnly:opts.previewOnly,skipUnchanged:opts.skipUnchanged}),
+  });
+  const {imageReview:r}=await ok('images/read',visionInput);
+  const {imageReview:checked}=await ok('images/check',{...pictureRef(r),responses:answerUnit});
+  assert.equal(checked.questions.length,0);
+  const result=await ok('images/confirm',{...pictureRef(checked),confirmed:true});
+  assert.equal(result.bundle.metadata.title,'纸条备份');
+  assert.equal(result.bundle.media.length,0);
+  assert.match(result.bundle.resultsHtml,/B 15\.60 mm/);
+  assert.deepEqual(result.bundle.materialsRows.map(row=>row[0]),['纸条','直尺']);
+  assert.deepEqual(await readdir(workRoot),[]);
+  const job={...edit,credentials,revision:result.revision,title:result.bundle.metadata.title,
+    keywords:result.bundle.metadata.keywords,rows:result.bundle.materialsRows};
+  assert.equal((await api('publish',{...job,revision:result.revision-1})).status,409);
+  const plan=await ok('preview-target',{...job,attachSource:true});
+  assert.ok(plan.previewOnly);
+  assert.equal(mock.uploaded.length,0);
+  assert.equal(mock.state.draft,null);
+  assert.ok((await ok('publish',job)).report.verified);
+  assert.equal(mock.uploaded.length,0);
+  const sent=await ok('publish',{...job,attachSource:true});
+  assert.ok(sent.report.verified && sent.report.receiptConfirmed);
+  assert.equal(mock.uploaded.length,1);
+  assert.ok((await ok('publish',{...job,attachSource:true})).unchanged);
+  assert.equal(mock.uploaded.length,1);
+  assert.equal(mock.state.calls.filter(c=>c.route==='experiment/save-experiment').length,2);
+  assert.equal((await readdir(workRoot,{recursive:true})).filter(f=>f.endsWith('.png')).length,0);
+});
+
+test('blank handwriting remains editable and provider errors cannot reveal private data',async t=>{
+  const {ok,api}=await gui(t,{aiFactory:()=>({reviewImage:async input=>{if(input.pages)return {text:'',questions:[]};throw Error('fictional-image-key');}})});
+  assert.equal((await api('images/read',{...visionInput,mode:'local'})).status,400);
+  const {imageReview:r}=await ok('images/read',visionInput);
+  assert.equal(r.text,'');
+  assert.equal((await api('images/confirm',{...pictureRef(r),confirmed:true})).status,400);
+  const failed=await api('images/check',{...pictureRef(r),text:photoText,responses:[],shareText:true,ai:photoAi});
+  assert.equal(failed.status,400);
+  assert.doesNotMatch(await failed.text(),/fictional-image-key/);
+  const manual=await ok('images/confirm',{...pictureRef(r),text:'结果：字迹不清，未录入数字。',confirmed:true});
+  assert.match(manual.bundle.resultsHtml,/字迹不清/);
+});
+
+test('stopping image inference prevents a late response from committing a new draft',async t=>{
+  const started=Promise.withResolvers();
+  const {api,ok,origin,headers}=await gui(t,{aiFactory:()=>({
+    async reviewImage(input,{signal}) {
+      started.resolve();
+      await once(signal,'abort');
+      return {text:photoText,questions:[]};
+    },
+  })});
+  const work=api('images/read',{mode:'vision',pages:[photoData],shareImages:true,ai:photoAi});
+  await started.promise;
+  assert.deepEqual(await ok('organize/cancel'),{cancelled:true});
+  const response=await work;
+  assert.equal(response.status,400);
+  assert.match((await response.json()).error,/已停止/);
+  const state=await (await fetch(origin+'/api/workbench',{headers})).json();
+  assert.equal(state.current,false);
+  assert.equal(state.imageReview,undefined);
+});
+
+test('explicit folder launches use session-only credentials, fixed destinations and no disk changes',async t=>{
+  const dir=await mkdtemp(path.join(testDirectory,'.test-credentials-'));
+  const source={'api.txt':photoAi.apiKey,'base_url.txt':photoAi.baseUrl+'/','eln_password.txt':'账号：demo-account\r\n密码：p:ass$word!\r\n'};
+  t.after(async()=>{for (const name of Object.keys(source)) await unlink(path.join(dir,name));await rmdir(dir);});
+  for (const [name,value] of Object.entries(source)) await writeFile(path.join(dir,name),value);
+  const session=await loadSessionStores(dir,[photoAi.baseUrl]);
+  assert.equal((await session.store.load()).password,'p:ass$word!');
+  const {ok,api}=await gui(t,session);
+  assert.deepEqual(await ok('credentials/status'),{saved:true,temporary:true});
+  const key=await ok('ai-key/status');
+  assert.deepEqual(key,{saved:true,temporary:true,available:false,baseUrl:photoAi.baseUrl,model:''});
+  assert.equal((await api('credentials/save',credentials)).status,400);
+  assert.equal((await api('ai-key/save',photoAi)).status,400);
+  await ok('credentials/clear');await ok('ai-key/clear');
+  assert.equal(await session.store.has(),false);
+  assert.equal(await session.aiKeyStore.has(),false);
+  for (const [name,value] of Object.entries(source)) assert.equal(await readFile(path.join(dir,name),'utf8'),value);
+  await writeFile(path.join(dir,'base_url.txt'),'https://outside.invalid');
+  await assert.rejects(loadSessionStores(dir,[photoAi.baseUrl]),/本机配置/);
+  const optional=()=>loadSessionStores(dir,[photoAi.baseUrl],{independent:true});
+  const loginOnly=await optional();
+  assert.equal(await loginOnly.store.has(),true);
+  assert.equal(loginOnly.aiKeyStore,undefined);
+  await writeFile(path.join(dir,'eln_password.txt'),'incomplete');
+  assert.deepEqual(await optional(),{});
+  await writeFile(path.join(dir,'base_url.txt'),photoAi.baseUrl);
+  const providerOnly=await optional();
+  assert.equal(await providerOnly.aiKeyStore.has(),true);
+  assert.equal(providerOnly.store,undefined);
+});
 
 test('read-only planning is separate from publication and can reuse a selected draft session',async t=>{
   const calls=[];
@@ -250,7 +463,7 @@ test('workbench serves local assets and binds Host, Origin and token on each API
   assert.doesNotMatch(html,/只调整分栏|127\.0\.0\.1|localhost|AI 仅逐句润色|日志计数/);
   assert.doesNotMatch(html,/(?:href|src)="https?:|\s(onclick|onsubmit)=/i);
   assert.equal((await fetch(origin + '/')).status,403);
-  for (const asset of ['/app.js','/style.css']) assert.equal((await fetch(origin + asset)).status,200);
+  for (const asset of ['/app.js','/style.css','/photo-review.css','/image-panel.js']) assert.equal((await fetch(origin + asset)).status,200);
   for (const overrides of [{'x-local-token':''},{'x-local-token':'x'.repeat(64)},{origin:'null'},{origin:'http://example.invalid'},{origin:''}]) {
     const r = await fetch(origin + '/api/credentials/status',{method:'POST',headers:{...headers,...overrides}});
     assert.equal(r.status,403);
@@ -705,6 +918,27 @@ test('source browser entry tries app mode then uses a shell-free default browser
   }});
   assert.ok(opened);
   assert.deepEqual(calls,[['msedge.exe',['--app='+url]],['chrome.exe',['--app='+url]],['rundll32.exe',['url.dll,FileProtocolHandler',url]]]);
+});
+
+test('macOS opens the local page only if LaunchServices accepts it',async()=>{
+  const url='http://127.0.0.1:1234/?token=fixture';
+  for(const outcome of [0,1,null,'missing']){
+    let detached=false,command;
+    const result=await openWorkbench(url,{platform:'darwin',launch(file,args,options){
+      command={file,args,options};
+      const proc=new EventEmitter();
+      proc.unref=()=>{detached=true;};
+      queueMicrotask(()=>{
+        if(outcome==='missing')return proc.emit('error',Error('missing'));
+        proc.emit('spawn');proc.emit('exit',outcome);
+      });
+      return proc;
+    }});
+    assert.equal(command.file,'/usr/bin/open');
+    assert.deepEqual(command.args,[url]);assert.equal(command.options.stdio,'ignore');
+    assert.equal(detached,true);
+    assert.equal(result,outcome===0);
+  }
 });
 
 test('NDJSON exposes completed batches before finishing, cancels a busy run, and retains the last completed edit', async t => {

@@ -57,12 +57,33 @@ function retryHint(error,details) {
   }
 }
 
+const filtered = (prefix='') => new AiError(prefix+'服务的内容审核拒绝了本批请求。','FILTERED');
+const filterCode = value => typeof value==='string' &&
+  /^(?:content[_ -]?filter(?:ed)?|content[_ -]?policy[_ -]?violation|responsibleaipolicyviolation|refusal)$/i.test(value.trim());
+function refusalMessage(message) {
+  const value=message?.refusal;
+  return value===true || typeof value==='string' && Boolean(value.trim()) || filterCode(value?.code) ||
+    Array.isArray(message?.content) && message.content.some(part=>part?.type==='refusal');
+}
+// Inspect only protocol fields. A successful reply may itself discuss policy,
+// quote an error object, or include the word "refusal" in its ordinary text.
+function explicitRefusal(envelope, httpError=false) {
+  const choice=envelope?.choices?.[0];
+  const error=envelope?.error ?? choice?.error ?? envelope;
+  if ([error?.code,error?.type,error?.innererror?.code,error?.inner_error?.code,choice?.finish_reason].some(filterCode) ||
+      refusalMessage(choice?.message) || refusalMessage(choice?.delta) || refusalMessage(envelope?.message)) return true;
+  if (!httpError && !envelope?.error && !choice?.error) return false;
+  const detail=typeof error==='string' ? error : error?.message ?? error?.detail;
+  return typeof detail==='string' && /\b(?:content_filter|content_policy_violation)\b|内容审核|内容过滤/i.test(detail.slice(0,8192));
+}
+
 export function providerError(status, raw, retryAfter) {
   const details = parseJson(raw);
+  const prefix = 'AI 服务返回 HTTP ' + status + '。';
+  if (explicitRefusal(details ?? raw,true)) return filtered(prefix);
   const error = details?.error ?? details;
   const reason = typeof error?.message === 'string' ? error.message : typeof error?.detail === 'string' ? error.detail : raw;
   const info = [error?.code, error?.type, error?.param, reason].filter(s=>typeof s==='string').join(' ').slice(0,8192);
-  const prefix = 'AI 服务返回 HTTP ' + status + '。';
   const quota = /insufficient[_ ]quota|quota[_ ](?:exceeded|exhausted|depleted|insufficient)|(?:exceeded|exhausted) (?:your |the )?(?:current |available )?quota|(?:weekly|monthly|daily).{0,45}(?:limit|quota).{0,25}(?:reach|exceed|exhaust)|(?:reach|exceed|exhaust).{0,45}(?:weekly|daily|monthly).{0,20}(?:limit|quota)|insufficient[_ ]balance|(?:余额|额度|配额|余量).{0,12}(?:不足|用尽|耗尽|用完|超限|为\s*0)|(?:本周|每周|一周|周累计|周度|当周|本月|今日).{0,55}(?:耗尽|用尽|用完|达到|超出|超过|上限)|(?:超过|超出|达到).{0,30}(?:本周|每周|一周|周限额|周上限|周配额)/i.test(info);
   if (status===402 || quota && [400,403,429].includes(status)) {
     return new AiError(prefix+'服务报告可用额度不足，已停止重试。请核对剩余额度和重置时间，恢复后再继续。','QUOTA');
@@ -91,8 +112,6 @@ export function providerError(status, raw, retryAfter) {
       if (/\btemperature\b/i.test(info)) return new AiError(prefix + '模型不接受指定的 temperature 参数。','TEMPERATURE');
       if (/\bstream(?:ing)?\b/i.test(info)) return new AiError(prefix + '模型不接受流式响应参数。','STREAM');
     }
-    if (/content_filter|content_policy_violation|内容审核|内容过滤/i.test(info))
-      return new AiError(prefix + '服务的内容审核拒绝了本批请求。','FILTERED');
     return new AiError(prefix + '服务拒绝了本批请求，未识别出具体原因。已停止重复发送，请核对模型 ID、地址和整理规范。','BAD_REQUEST');
   }
   return new AiError(prefix + '请检查服务设置或 API Key。');
@@ -128,7 +147,9 @@ export async function readResponse(url, pinned, apiKey, payload, signal, refresh
   try {
     if (response.statusCode !== 200) {
       let raw = '';
-      if ([400,403,413,422,429].includes(response.statusCode)) {
+      // Some gateways wrap an explicit rejection in an otherwise retryable
+      // status. Inspect a bounded diagnostic before deciding to retry.
+      if (response.statusCode>=400 && response.statusCode<600) {
         response.setEncoding('utf8');
         for await (const chunk of response) {
           refresh();
@@ -141,9 +162,9 @@ export async function readResponse(url, pinned, apiKey, payload, signal, refresh
       throw error;
     }
     onStatus(response.statusCode);
-    const stream = delta && /^text\/event-stream\b/i.test(response.headers['content-type'] || '');
+    const eventStream = /^text\/event-stream\b/i.test(response.headers['content-type'] || '');
     response.setEncoding('utf8');
-    let pending = '', finished = false, received = 0;
+    let pending = '', finished = false, received = 0, stream;
     function inferenceError(envelope) {
       const error = envelope.error ?? envelope;
       const reason = JSON.stringify(error).slice(0,8192);
@@ -159,10 +180,10 @@ export async function readResponse(url, pinned, apiKey, payload, signal, refresh
       return failure;
     }
     function checkEnvelope(parsed) {
+      if (explicitRefusal(parsed)) throw filtered();
       if (parsed?.error || (!parsed?.choices && Number(parsed?.code ?? parsed?.status)>=400)) throw inferenceError(parsed);
       const reason=parsed?.choices?.[0]?.finish_reason;
       if (reason==='length' || reason==='max_tokens') throw new AiError('模型输出达到长度上限，本批内容不完整。','OUTPUT_LIMIT');
-      if (reason==='content_filter') throw new AiError('服务的内容审核拒绝了本批请求。','FILTERED');
       if (reason==='error') throw inferenceError(parsed.choices[0]);
       if (reason==='stop' || reason==='tool_calls') finished=true;
     }
@@ -171,17 +192,30 @@ export async function readResponse(url, pinned, apiKey, payload, signal, refresh
       if (!value.startsWith('data:')) return;
       const data = value.slice(5).trim();
       if (!data) return;
-      if (data === '[DONE]') return true;
+      if (data === '[DONE]') {
+        if (!delta) throw incomplete();
+        return true;
+      }
       const parsed = parseJson(data);
       if (!parsed) throw incomplete();
       checkEnvelope(parsed);
-      await delta(parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message ?? {});
+      // A gateway may stream an error even for non-streaming image requests.
+      // Inspect it, but never accept a stream as a complete JSON document.
+      await delta?.(parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message ?? {});
     }
     for await (const chunk of response) {
       refresh();
       received += chunk.length;
-      if (received > maxResponse * (stream ? 8 : 1)) throw new AiError('模型响应超出本机处理上限。','OUTPUT_LIMIT');
       pending += chunk;
+      // Gateways sometimes keep the original response type after replacing
+      // an answer with a JSON error, or omit it on a streamed rejection.
+      if (stream===undefined) {
+        const start=pending.slice(0,64).trimStart();
+        if (start.startsWith('{') || start.startsWith('[')) stream=false;
+        else if (start && (eventStream || /^(?:data|event|id|retry)?:/.test(start))) stream=true;
+        else if (start.length>=6 || pending.length>=64) stream=eventStream;
+      }
+      if (received > maxResponse * (stream && delta ? 8 : 1)) throw new AiError('模型响应超出本机处理上限。','OUTPUT_LIMIT');
       if (stream) {
         let end;
         while ((end = pending.indexOf('\n')) >= 0) {
@@ -198,7 +232,7 @@ export async function readResponse(url, pinned, apiKey, payload, signal, refresh
       checkEnvelope(parsed);
       return parsed;
     }
-    if (pending && await line(pending) === true || finished) return true;
+    if ((pending && await line(pending) === true) || (finished && delta)) return true;
     throw incomplete();
   } finally { response.destroy(); }
 }

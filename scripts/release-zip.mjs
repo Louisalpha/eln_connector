@@ -2,6 +2,7 @@ import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 
 export const PORTABLE_FOLDER = '鹰谷实验记录助手-便携版';
 export const MAC_FOLDER = 'InELN-macOS';
+export const WORKBUDDY_FOLDER = 'ineln';
 const macMode = name=>name===MAC_FOLDER+'/Start-InELN.command' ? 0o100755 : 0o100644;
 const utf8 = 0x0800;
 const deflate = 8;
@@ -15,9 +16,17 @@ function fail(message) {
   throw new Error('发布 ZIP ' + message + '。');
 }
 
-function checkName(name, seen, macOS) {
-  const folder=macOS ? MAC_FOLDER : PORTABLE_FOLDER;
-  if (typeof name !== 'string' || !name.isWellFormed() || !name.startsWith(folder + '/')) {
+function archiveFolder(macOS, workBuddy, distribution) {
+  if (distribution) {
+    if (macOS || workBuddy) fail('通用发布格式不能与旧格式混用');
+    return null;
+  }
+  if (macOS && workBuddy) fail('不能同时使用 macOS 和 WorkBuddy 格式');
+  return workBuddy ? WORKBUDDY_FOLDER : macOS ? MAC_FOLDER : PORTABLE_FOLDER;
+}
+
+function checkName(name, seen, folder) {
+  if (typeof name !== 'string' || !name.isWellFormed() || (folder !== null && !name.startsWith(folder + '/'))) {
     fail('条目须位于便携版顶层文件夹内');
   }
   const segments = name.split('/');
@@ -25,7 +34,16 @@ function checkName(name, seen, macOS) {
       /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
     fail('条目路径无效');
   }
-  const windowsName = name.toLowerCase();
+  const windowsName = (folder === null ? name.normalize('NFC') : name).toLowerCase();
+  if (folder === null) {
+    // Distributions may include loose documentation beside the application.
+    // A file cannot also serve as a directory, independent of entry order.
+    if (seen.has(windowsName+'/')) fail('文件和目录同名');
+    for (let i=windowsName.indexOf('/');i>=0;i=windowsName.indexOf('/',i+1)) {
+      if (seen.has(windowsName.slice(0,i))) fail('文件和目录同名');
+      seen.add(windowsName.slice(0,i+1));
+    }
+  }
   if (seen.has(windowsName)) fail('出现重复的文件名');
   seen.add(windowsName);
 }
@@ -45,20 +63,22 @@ function checkZip32(length) {
 }
 
 // Each entry has a complete archive name, file bytes and an optional modification time.
-export function createZipBuffer(entries,{macOS=false}={}) {
+export function createZipBuffer(entries,{macOS=false,workBuddy=false,distribution=false}={}) {
+  const folder = archiveFolder(macOS, workBuddy, distribution);
   if (!Array.isArray(entries) || entries.length >= 0xffff) fail('条目数无效');
   const seen = new Set();
-  const sorted = entries.map(({name, data, mtime}) => {
-    checkName(name, seen, macOS);
+  const sorted = entries.map(({name, data, mtime, mode=0o100644}) => {
+    checkName(name, seen, folder);
+    if (distribution && mode!==0o100644 && mode!==0o100755) fail('仅支持普通文件的发布权限');
     const filename = Buffer.from(name, 'utf8');
     if (filename.length > 0xffff || !(data instanceof Uint8Array)) fail('文件名过长或文件数据无效');
     checkZip32(data.byteLength);
-    return {filename, data, mtime};
+    return {filename, data, mtime:distribution?undefined:mtime, mode};
   }).sort((a, b) => a.filename.compare(b.filename));
 
   const locals = [], directory = [];
   let localOffset = 0, directorySize = 0;
-  for (const {filename, data, mtime} of sorted) {
+  for (const {filename, data, mtime, mode} of sorted) {
     const compressed = deflateRawSync(data, {level:9});
     checkZip32(compressed.length);
     const stamp = dosStamp(mtime);
@@ -77,7 +97,8 @@ export function createZipBuffer(entries,{macOS=false}={}) {
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(centralSignature, 0);
-    central.writeUInt16LE(macOS ? 0x0314 : 20, 4);
+    central.writeUInt16LE(macOS || distribution ? 0x0314 : 20, 4);
+    if (distribution) central.writeUInt16LE(mode,40);
     if (macOS) central.writeUInt16LE(macMode(filename.toString('utf8')),40);
     // Version needed through extra-field length are identical in both header layouts.
     local.copy(central, 6, 4, 30);
@@ -98,7 +119,8 @@ export function createZipBuffer(entries,{macOS=false}={}) {
 }
 
 // Inspect the single-disk, descriptor-free release format and check the actual inflated payloads.
-export function inspectZipBuffer(buffer,{macOS=false}={}) {
+export function inspectZipBuffer(buffer,{macOS=false,workBuddy=false,distribution=false,onEntry}={}) {
+  const folder = archiveFolder(macOS, workBuddy, distribution);
   if (!Buffer.isBuffer(buffer) || buffer.length < 22) fail('文件不完整');
   const end = buffer.length - 22;
   if (buffer.readUInt32LE(end) !== endSignature || buffer.readUInt32LE(end + 4) !== 0 ||
@@ -127,7 +149,10 @@ export function inspectZipBuffer(buffer,{macOS=false}={}) {
     if (central + 46 + nameLength > end) fail('中央目录文件名超出边界');
     const nameBytes = buffer.subarray(central + 46, central + 46 + nameLength);
     const name = decoder.decode(nameBytes);
-    checkName(name, seen, macOS);
+    checkName(name, seen, folder);
+    const mode=buffer.readUInt16LE(central+40);
+    if (distribution && (buffer.readUInt16LE(central+4)!==0x0314 || buffer.readUInt16LE(central+38)!==0 ||
+        (mode!==0o100644 && mode!==0o100755))) fail('发布文件权限无效');
     if (macOS && (buffer.readUInt16LE(central+4)!==0x0314 || buffer.readUInt16LE(central+40)!==macMode(name))) {
       fail('macOS 文件执行权限不正确');
     }
@@ -143,7 +168,10 @@ export function inspectZipBuffer(buffer,{macOS=false}={}) {
     if (engine.bytesWritten !== compressedSize || raw.length !== size || (crc32(raw) >>> 0) !== checksum) {
       fail('条目解压长度或 CRC-32 核验失败');
     }
-    entries.push({name, flags, method, crc32:checksum, compressedSize, size, localOffset, dataOffset});
+    const entry={name, flags, method, crc32:checksum, compressedSize, size, localOffset, dataOffset};
+    if (distribution) entry.mode=mode;
+    onEntry?.(entry,raw);
+    entries.push(entry);
     nextLocal = dataOffset + compressedSize;
     central += 46 + nameLength;
   }

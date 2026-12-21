@@ -1,0 +1,36 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ineln",
+  "version": "2.0.0",
+  "description": "整理投递的文档和照片，在 WorkBuddy 审阅、改稿，亲自保存整份记录或给鹰谷草稿补附件。",
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": {
+          "zh": "鹰谷记录",
+          "en": "InELN Review"
+        },
+        "description": {
+          "zh": "整理投递的文档和照片，在 WorkBuddy 审阅、改稿，亲自保存整份记录或给鹰谷草稿补附件。",
+          "en": "Review documents and photos in WorkBuddy, then save an InELN draft or add files to an existing draft."
+        }
+      },
+      "connectors": [
+        {
+          "id": "ineln.ineln",
+          "name": "ineln",
+          "provider": "ineln",
+          "displayName": {
+            "zh": "鹰谷记录",
+            "en": "InELN Review"
+          },
+          "description": {
+            "zh": "按原文分栏、保留图表和修改历史。在 WorkBuddy 内审阅，由本人决定保存。",
+            "en": "Organize local records, preserve version history and display a manual review page in WorkBuddy."
+          }
+        }
+      ]
+    }
+  }
+}

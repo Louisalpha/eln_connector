@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { access, lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emitLog } from './runtime-logger.mjs';
@@ -77,6 +77,51 @@ export function defaultCredentialPath() {
   return path.join(process.env.LOCALAPPDATA, 'InELNAssistant', 'credentials.dpapi.json');
 }
 
+// Only the fixed, local config directory is accepted at startup. WorkBuddy
+// can review without a provider and can use either valid file set alone.
+export async function loadSessionStores(folder,allowedBases,{independent=false}={}) {
+  async function plain(name) {
+    const file=path.join(folder,name);
+    const stat=await lstat(file);
+    if (!stat.isFile() || stat.nlink!==1 || stat.size>16384) throw Error();
+    return (await readFile(file,'utf8')).replace(/^\uFEFF/,'').replace(/[\r\n]+$/,'');
+  }
+  function session(value) {
+    return {
+      temporary:true,
+      async has(){return Boolean(value);},
+      async load(){return value?{...value}:null;},
+      async save(next){value={...next};},
+      async clear(){value=null;},
+    };
+  }
+  async function provider() {
+    const baseUrl=(await plain('base_url.txt')).trim().replace(/\/+$/,'');
+    if (!allowedBases.includes(baseUrl)) throw Error();
+    const apiKey=(await plain('api.txt')).trim();
+    if (!/^[\x21-\x7e]{1,8192}$/.test(apiKey)) throw Error();
+    return session({baseUrl,apiKey,model:''});
+  }
+  async function login() {
+    const lines=(await plain('eln_password.txt')).split(/\r?\n/);
+    if (lines.length!==2) throw Error();
+    const account=/^\s*(?:账号|邮箱|帐户|账户|用户名|account|username)\s*[:=：]\s*(.+)$/i.exec(lines[0])?.[1].trim();
+    const password=/^\s*(?:密码|password)\s*[:=：]\s*(.+)$/i.exec(lines[1])?.[1];
+    return session(credentials({account,password}));
+  }
+  if(independent) {
+    const options={};
+    try {options.store=await login();} catch { /* Fall back to the system credential store. */ }
+    try {options.aiKeyStore=await provider();} catch { /* The optional API is disabled by default. */ }
+    return options;
+  }
+  try {
+    return {store:await login(),aiKeyStore:await provider()};
+  } catch {
+    throw Error('本机配置缺失或格式不正确。请核对三个配置文件，或直接使用普通启动器。');
+  }
+}
+
 // Keep each optional CLI store separate, just as separate DPAPI files are on Windows.
 function macKeychain(filePath, provider, protectedCredentials, suffix) {
   const service = 'com.integle.eln-connector' + suffix + (filePath
@@ -121,6 +166,24 @@ export function createAiKeyStore(options = {}) {
         typeof model!=='string' || model.length>256 || /[\x00-\x1f\x7f]/.test(model)) throw Error('校内模型凭据无效。');
     return {baseUrl,apiKey,model};
   },'.campus-ai');
+}
+
+// A desktop service selection must never replace the WorkBuddy/manual key or
+// the ELN login. Only the encrypted envelope contains the URL and model IDs.
+export function createDesktopAiKeyStore(options = {}) {
+  const platform = options.platform ?? process.platform;
+  if (!['win32','darwin'].includes(platform)) throw Error('当前系统不支持加密保存 API Key。');
+  const filePath = options.filePath ?? (platform === 'darwin' ? undefined :
+    path.join(path.dirname(defaultCredentialPath()), 'desktop-ai.dpapi.json'));
+  return encryptedStore({...options, filePath}, value => {
+    const {baseUrl, apiKey, model = '', visionModel = '', reasoningEffort = 'auto'} = value ?? {};
+    if (typeof baseUrl !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(baseUrl) ||
+        typeof apiKey !== 'string' || !/^[\x21-\x7e]{1,8192}$/.test(apiKey) ||
+        ![model, visionModel, reasoningEffort].every(field => typeof field === 'string' && /^[\x21-\x7e]{0,200}$/.test(field))) {
+      throw Error('AI 服务设置无效。');
+    }
+    return {baseUrl, apiKey, model, visionModel, reasoningEffort};
+  }, '.desktop-ai');
 }
 
 function encryptedStore({ filePath, platform = process.platform, provider = runHelper, onLog, rememberSecret },validate,suffix) {

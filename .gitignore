@@ -26,3 +26,26 @@ connection.txt
 *-compiled/
 *.docx
 !examples/synthetic-record.docx
+# Keep imported notebook photos out of the repository.
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+!examples/synthetic-photo.png
+!examples/synthetic-handwriting.png
+# Private Windows workspaces must never be published from a checkout.
+/本机数据/
+/投递/
+/历史归档/
+/鹰谷个人工作区/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.bundle
+**/ineln/scripts/binding.json
+**/ineln/scripts/src/
+**/ineln/scripts/ui/
+**/ineln/scripts/prompts/
+**/ineln/scripts/examples/
+ineln.zip

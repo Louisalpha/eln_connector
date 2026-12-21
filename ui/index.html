@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>鹰谷实验记录助手</title>
-  <link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/photo-review.css"><script type="module" src="/app.js"></script>
 </head>
 <body>
   <header class="mast">
@@ -21,22 +22,83 @@
         <button data-step="2" disabled><b>2</b>预览</button><i></i>
         <button data-step="3" disabled><b>3</b>保存</button>
       </nav>
-      <button id="openSettings" class="quiet"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="12" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>设置</button>
+      <div class="top-actions">
+        <button id="openLibrary" hidden><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h5v16H3zM8 4h5v16H8zM14 6l4-1 4 14-4 1zM3 8h10"/></svg>记录库 <span id="libraryCount"></span></button>
+        <button id="openSettings" class="quiet"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="12" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>设置</button>
+      </div>
     </div>
   </header>
   <main class="layout">
     <p id="message" role="status" aria-live="polite"></p>
+    <div id="syncWarning" class="warning" hidden>
+      <span id="syncStatus" role="status"></span> <button id="retrySync" class="plain">重新连接</button>
+    </div>
+    <div id="receiptStrip" hidden role="status"><span id="receiptText"></span><button id="viewReceipt" class="plain">详情</button></div>
+    <div class="between" id="revisionNotice" hidden>
+      <span id="revisionMessage" role="status"></span>
+      <div class="inline"><button id="compareRevision">查看差异</button><button id="newRevision" class="primary">打开新版</button></div>
+    </div>
+    <div id="backgroundWork" hidden><span id="backgroundProgress"></span><button id="stopBackground" class="plain">停止处理</button></div>
+    <aside id="libraryCurrent" hidden>
+      <div class="inline">
+        <button id="backFromReference" hidden><svg class="glyph" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg><span id="referenceDestination">返回首页</span></button>
+        <span class="saved-dot"></span><span id="localSaveState" role="status"></span>
+      </div>
+      <div class="inline">
+        <button class="plain" id="makeCopy" hidden>另存工作副本</button>
+        <button class="plain" id="photoCopy" hidden>单独核对原图</button>
+        <button class="plain" id="saveSnapshot">存到本机</button>
+        <button class="plain" id="compareNamesake" hidden>对照同名稿</button>
+        <button class="plain" id="versionHistory">历史版本</button>
+        <button class="plain" id="reviewLater" hidden>稍后处理</button>
+      </div>
+    </aside>
+    <section id="reviewHome" class="page" hidden>
+      <div class="sheet empty-review">
+        <svg viewBox="0 0 64 64" width="62" height="62" aria-hidden="true"><rect width="64" height="64" rx="18" fill="#e0f4ee"/>
+          <path d="M13 31l7-14h24l7 14v15H13Z" fill="#fff" stroke="#08786d" stroke-width="2.2" stroke-linejoin="round"/>
+          <path d="M13 31h11l3 6h10l3-6h11" fill="none" stroke="#08786d" stroke-width="2.2" stroke-linejoin="round"/>
+          <path d="M32 11v17m-6-6 6 6 6-6" fill="none" stroke="#08786d" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/></svg>
+        <h1 id="queueHeadline" aria-live="polite">暂无待审记录</h1>
+        <p id="queueLead">把资料放进投递文件夹，WorkBuddy 整理后会留在这里。</p>
+        <div class="home-actions"><button class="primary" id="homeInbox">打开投递文件夹</button><button id="homeHistory">查看历史</button></div>
+        <button id="homeImport" class="plain">直接预览本机文档</button>
+        <input id="homeDocument" type="file" accept=".docx,.pdf,.txt,.md" aria-label="选择本机文档" hidden>
+        <div class="destination-display"><span id="homePath"></span><button class="plain" id="changeInbox">更改</button></div>
+        <div class="home-check hint"><span id="homeChecked"></span><button id="checkNow" class="plain" hidden>现在整理</button></div>
+        <p class="hint" id="checkHint" role="status">在 WorkBuddy 说“整理鹰谷记录并打开待审”可立即检查。</p>
+      </div>
+      <details id="firstUse" class="sheet">
+        <summary>首次使用 · 在 WorkBuddy 设置定时收件</summary>
+        <p id="setupHint" role="status">仅需设置一次。默认每小时检查，到待审即停。启用状态以 WorkBuddy 的「定时任务」为准。</p>
+        <p id="schedulePhrase"><!-- setupRequest --></p>
+        <button class="plain" id="copyPhrase">复制设置指令</button>
+      </details>
+    </section>
     <section id="step1" class="page intro">
-      <h1>整理实验记录</h1>
-      <p class="lede">导入原稿，AI 整理后先预览，再保存到鹰谷草稿。</p>
+      <button id="backFromImport" hidden class="plain">返回首页</button>
+      <h1 id="importHeading">整理实验记录</h1>
+      <p id="importIntro" class="lede">导入原稿，AI 整理后先预览，再保存到鹰谷草稿。</p>
+      <div id="libraryQuick" class="sheet" hidden>
+        <div><strong id="quickTitle">投递文件夹</strong><p class="hint" id="quickStatus">在 WorkBuddy 说“整理鹰谷记录”即可收件。</p></div>
+        <div class="inline"><button class="plain" id="openInbox">投递文件夹</button><button id="continueRecent">打开记录库</button></div>
+      </div>
       <div class="sheet import-sheet">
         <div class="source-switch">
-          <button id="fileTab" aria-pressed="true" aria-controls="filePane"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3a1 1 0 0 1 1-1h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1zM14 2v6h5M9 12h6M9 16h4"/></svg>上传文件</button>
+          <button id="fileTab" aria-pressed="true" aria-controls="filePane"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3a1 1 0 0 1 1-1h8l5 5v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1zM14 2v6h5M9 12h6M9 16h4"/></svg>本机文件</button>
           <button id="textTab" aria-pressed="false" aria-controls="textPane"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="4" rx="2"/><path d="M7 4H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M8 11h8M8 15h6"/></svg>粘贴文字</button>
+          <button id="imageTab" aria-pressed="false" aria-controls="imagePane"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m3 17 4-4 4 4 5-6 5 5"/></svg>图片识别</button>
+          <button id="folderTab" aria-pressed="false" aria-controls="folderPane" hidden><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>投递文件夹</button>
+        </div>
+        <div id="folderPane" hidden>
+          <h2>批量整理</h2>
+          <p>每份文档单独放，同一份记录的多张照片放到一个子文件夹。</p>
+          <div class="between" id="folderPlace"></div>
+          <div class="actions" id="folderActions"></div>
         </div>
         <div id="filePane">
           <label id="dropArea" for="docx">
-            <input id="docx" type="file" accept=".docx,.pdf,.txt,.md" aria-label="选择实验记录">
+            <input id="docx" type="file" multiple accept=".docx,.pdf,.txt,.md,.jpg,.jpeg,.png,.webp" aria-label="选择实验记录">
             <svg class="upload-art" width="82" height="68" viewBox="0 0 82 68" fill="none" aria-hidden="true">
               <path d="M18 8h28l11 11v33H18z" fill="#e5f2ef" stroke="#8eb9b0" stroke-width="1.4" transform="rotate(-11 38 30)"/>
               <path d="M30 4h21l12 12v37a4 4 0 0 1-4 4H30a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4z" fill="white" stroke="#428d82" stroke-width="1.6"/>
@@ -46,52 +108,93 @@
               <path d="M61 56V44m-5 5 5-5 5 5" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
             <span id="dropText">把记录拖到这里，或<span class="link">选择文件</span></span>
-            <small id="dropHint">Word、PDF、TXT 或 Markdown · 最大 256 MB</small>
+            <small id="dropHint">Word、PDF、TXT、Markdown 或图片 · 支持粘贴截图</small>
           </label>
+        </div>
+        <div id="sampleArea" class="between" hidden>
+          <span class="hint">试试一份缺了单位的手写记录，看看 AI 会问什么。</span>
+          <button id="usePhotoExample" class="plain">试用虚构手写样图</button>
         </div>
         <div id="textPane" hidden>
           <textarea id="rawNotes" rows="7" aria-label="实验记录原文" placeholder="在这里粘贴实验记录，保留原文的分段即可。"></textarea>
         </div>
+        <div id="imagePane" hidden>
+          <div class="photo-grid">
+            <section class="photo-source">
+              <div class="between">
+                <h2 id="photoIndex">原图</h2>
+                <div class="inline">
+                  <button id="photoJump" type="button" aria-controls="photoQuestions" hidden></button>
+                  <button class="quiet" id="photoZoom" aria-pressed="false">放大</button>
+                  <button class="quiet" id="photoRotate">旋转</button>
+                  <button class="quiet" id="photoRemove">移除</button>
+                </div>
+              </div>
+              <div class="photo-view" id="photoView" tabindex="0" aria-label="原图查看区"><img id="photoImg" alt="正在核对的实验图片"></div>
+              <div class="photo-strip">
+                <div id="photoThumbs" role="group" aria-label="切换图片"></div>
+                <label class="choose-file" id="photoAddLabel">＋ 加图<input id="photoAdd" type="file" accept=".jpg,.jpeg,.png,.webp" multiple aria-label="添加图片"></label>
+              </div>
+              <div id="photoOrder" class="inline" hidden>
+                <span class="hint">按图序识别</span>
+                <button id="photoEarlier" class="plain">前移</button>
+                <button id="photoLater" class="plain">后移</button>
+              </div>
+            </section>
+            <section id="photoReady" class="photo-notes">
+              <h2>从手写记录整理</h2>
+              <p>如果照片横着，请先点“旋转”把字转正。多张照片会按图序一起交给所选视觉模型。</p>
+              <div class="read-options">
+                <strong>优先用 AI 识图</strong>
+                <p>直接辨认手写文字、表格和读数。识别有可能出错，请对照原图检查样品名、数字和单位。</p>
+                <strong>有疑问就继续问</strong>
+                <p>回答后，AI 会结合前文追问。你也可以直接修改核对稿，或保留没记全的原文。</p>
+              </div>
+              <label class="check"><input type="checkbox" id="photoResultsOnly">只提取标题、日期、样品和结果表</label>
+              <p class="hint">勾选后仍会发送整张图片，只改变识别范围。图片默认不附到鹰谷。</p>
+            </section>
+            <section id="photoReview" hidden>
+              <div class="between"><h2><label for="photoText">核对稿</label></h2><span id="photoBadge"></span></div>
+              <p class="warning" id="photoWarning" role="alert" hidden></p>
+              <textarea id="photoText" rows="8" maxlength="50000" spellcheck="false" placeholder="对照原图补录或修正文字"></textarea>
+              <div id="photoNumbers" role="group" aria-label="点击定位核对稿中的数字"></div>
+              <div id="photoUnderstanding" hidden><strong>AI 的理解 · 仅供核对</strong><p id="photoSummary"></p></div>
+              <div id="photoQueries" hidden>
+                <h3 id="photoCount" aria-live="polite"></h3>
+                <div id="photoQuestions"></div>
+                <p class="hint">保留的文字会进入预览。删改核对稿后选“已在原文修正”。</p>
+              </div>
+              <div id="photoDone" hidden>
+                <div class="between"><span class="hint">可继续修改，或让 AI 再核对一次。</span><button class="plain" id="askAgain">再问 AI</button></div>
+                <label class="check"><input type="checkbox" id="photoVerified">我已核对日期、样品、数字和单位，未记录的内容按原样保留</label>
+              </div>
+              <details id="photoPast" hidden><summary>查看核对过程</summary><div id="photoTimeline"></div></details>
+            </section>
+          </div>
+        </div>
         <details id="extrasPanel" class="disclosure">
           <summary><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>补充说明或参考模板<span id="extraMark"></span></summary>
           <label for="supplementalNotes">补充说明</label>
-          <textarea id="supplementalNotes" rows="2" placeholder="例如，按原稿顺序保留图和表"></textarea>
+          <textarea id="supplementalNotes" maxlength="4000" rows="2" placeholder="例如，按原稿顺序保留图和表"></textarea>
           <label for="templateFile">参考模板</label>
           <input id="templateFile" type="file" accept=".docx,.pdf,.md,.txt">
           <div class="inline"><p id="templateStatus" role="status"></p><button class="quiet" id="clearTemplate" hidden>移除</button></div>
         </details>
-        <div class="campus">
-          <div id="modelField">
-            <label for="aiModel" id="modelLabel">校内模型</label>
-            <div class="input-action">
-              <select id="aiModel" aria-labelledby="modelLabel">
-                <option value="">自动选择</option>
-                <option value="deepseek-v4-flash">deepseek-v4-flash</option>
-                <option value="glm-5.3-flash">glm-5.3-flash</option>
-              </select>
-              <button id="models" class="plain" title="从校内服务读取全部可用模型"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8.2 8.2 0 0 0-14-4l-2 2m0-5v5h5M4 14a8.2 8.2 0 0 0 14 4l2-2m0 5v-5h-5"/></svg>读取模型</button>
-            </div>
+        <div id="imageActions" hidden>
+          <p class="hint"><span id="imagePrivacy"></span> <span class="warning" id="imageHttp">HTTP 传输未加密。</span></p>
+          <div class="actions import-actions">
+            <button class="quiet back" id="photoDiscard">清空图片</button>
+            <button class="plain" id="photoManual" hidden>手动录入</button>
+            <button class="plain" id="photoOffline" hidden>本机 OCR</button>
+            <button class="plain" id="photoRetry" hidden>重新识图</button>
+            <span id="photoProgress" role="status" hidden></span>
+            <button id="photoStop" hidden>停止</button>
+            <button id="photoApply" hidden>仅应用回答</button>
+            <button id="photoAi" class="primary">用自选 API 识图</button>
           </div>
-          <div id="effortField">
-            <label for="aiEffort">思考强度</label>
-            <select id="aiEffort" title="自动沿用校内服务的默认设置">
-              <option value="auto">自动</option>
-              <option value="low">低</option>
-              <option value="high">高</option>
-              <option value="max">最高</option>
-            </select>
-          </div>
-          <div id="keyField">
-            <label for="aiKey">API Key</label>
-            <div class="input-action" id="enterKey">
-              <input id="aiKey" type="password" autocomplete="off" spellcheck="false" maxlength="8192" placeholder="输入校内 Key">
-              <button class="plain" id="rememberKey" title="仅在自己的电脑上使用，按当前系统用户加密保存"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></svg>记住</button>
-            </div>
-            <div id="storedKey" hidden><span><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 13 5 5L20 6"/></svg>本机已记住</span><button id="forgetKey" class="quiet">忘记</button></div>
-          </div>
-          <p id="serviceHint" class="hint"></p>
         </div>
-        <div class="actions import-actions">
+        <div class="actions import-actions" id="normalActions">
+          <button id="serviceButton" class="plain" type="button" hidden>设置 AI</button>
           <button id="localPreview" class="quiet">仅本机预览</button>
           <button class="primary wide" id="preview">开始整理 <svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
         </div>
@@ -106,6 +209,7 @@
           <button id="openEditor"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9M4 15 16 3a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1zM14 6l5 5"/></svg>编辑正文</button>
         </div>
       </div>
+      <p class="warning" id="partialReview" role="status" hidden></p>
       <div id="aiPanel" class="sheet progress-card" role="status" hidden>
         <div class="between">
           <div class="inline"><strong id="aiProgressLabel">正在准备</strong><span class="hint" id="aiTime"></span></div>
@@ -119,6 +223,24 @@
           <button class="primary" id="continueAi">继续整理</button>
         </div>
       </div>
+      <details id="reviewNotesPanel" class="disclosure" hidden>
+        <summary>补充说明<span id="noteExcerpt"></span></summary>
+        <label for="reviewNotes" class="hint">重新整理时会发给所选 AI，说明本身不会写入鹰谷。</label>
+        <textarea id="reviewNotes" maxlength="4000" rows="2" placeholder="例如，表格保留原始列名"></textarea>
+      </details>
+      <details id="sourceEvidence" class="sheet" hidden>
+        <summary id="sourceEvidenceLabel">同组原图</summary>
+        <div id="sourceEvidenceImages"></div>
+      </details>
+      <details id="pictureEvidence" class="sheet" hidden>
+        <summary id="pictureEvidenceTitle">图片与核对稿</summary>
+        <div class="photo-grid"><div id="pictureCopies"></div><div>
+          <pre id="pictureCopyText"></pre>
+          <details id="pictureOriginalPanel" hidden><summary>对照 AI 首次转录</summary><pre id="pictureOriginal"></pre></details>
+          <div id="pictureHistory"></div>
+        </div></div>
+        <button id="backToPaper" class="plain" hidden>收起原图，返回正文</button>
+      </details>
       <details id="audit" class="notice" hidden><summary id="reviewSummary"></summary><ul></ul></details>
       <div class="sheet paper">
         <div class="metadata">
@@ -142,8 +264,15 @@
         <div class="paper-foot"><button id="retryAi" class="quiet"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8.2 8.2 0 0 0-14-4l-2 2m0-5v5h5M4 14a8.2 8.2 0 0 0 14 4l2-2m0 5v-5h-5"/></svg>重新整理</button></div>
       </div>
       <div class="sticky-actions">
-        <button class="quiet" data-go="1">返回导入</button>
+        <button class="quiet" data-go="1">另行导入</button>
+        <span id="recordHint" class="hint" hidden></span>
+        <button id="appendReceipt" hidden class="plain">上次附件回执</button>
+        <button id="appendFiles" hidden aria-haspopup="dialog"><svg class="glyph" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11-8 8a6 6 0 0 1-9-8l8-8a4 4 0 0 1 6 6l-8 8a2 2 0 1 1-3-3l7-7"/></svg><span id="appendCaption">给已有草稿补附件</span></button>
+        <button id="saveRecord" hidden>保存整份记录…</button>
+        <span id="saveContext" class="hint" hidden></span>
+        <button class="quiet" id="changeDestination" hidden>位置与附件</button>
         <div class="inline"><button id="openChat"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20a10 10 0 0 0 10-9c0-5-4-9-10-9S2 6 2 11c0 2 .6 4 2 5l-1 5 5-2c1 .6 3 1 4 1zM8 9h8M8 13h5"/></svg>让 AI 修改</button>
+          <button class="primary" id="quickSave" hidden>选择记录本</button>
           <button class="primary" id="toUpload" data-go="3">选择保存位置 <svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button></div>
       </div>
     </section>
@@ -151,6 +280,7 @@
       <h1 id="saveHeading">保存到鹰谷</h1>
       <p id="saveTitle" class="lede">选择一个草稿或新建实验页。</p>
       <div id="saveSheet" class="sheet save-sheet">
+        <p id="copyNotice" class="hint" hidden></p>
         <details id="accountPanel" open>
           <summary><span>鹰谷账号</span><span class="hint" id="credState"></span><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
           <div class="pair">
@@ -167,24 +297,30 @@
             <label>会话 Cookie<input type="password" id="cookieHeader" autocomplete="off" spellcheck="false" placeholder="仅用于当前会话，账号和密码留空"></label>
           </details>
         </details>
-        <div class="target">
+        <div class="target" id="receiptTarget" hidden>
+          <h2>上次保存的回执待核对</h2><p id="receiptHint"></p>
+          <p class="hint">只读核对写入时的正文。请在鹰谷确认原页和附件，系统不会重发。</p>
+        </div>
+        <div class="target" id="targetControls">
           <h2>保存位置</h2>
           <div class="target-input">
             <select aria-label="选择方式" id="targetType">
+              <option id="originalOption" value="bound" hidden disabled>上次保存的原页</option>
               <option value="number">按页码定位</option><option value="draft">我的草稿</option><option value="new">新建实验页</option>
             </select>
             <label id="numberLabel"><input id="expNum" aria-label="实验页码" placeholder="输入实验页码"></label>
             <label id="targetLabel" hidden><span id="targetCaption" class="sr"></span><select id="targetList" aria-label="选择目标"></select></label>
             <span class="hint" id="targetHint" hidden>先读取列表，再选位置。</span>
           </div>
-          <p class="hint" id="overwriteNote">将覆盖标题、关键词、正文和材料表，保留已有附件。</p>
+          <p class="warning" id="overwriteNote">将覆盖标题、关键词、正文和材料表，保留已有附件。<span class="append-tip">只想补文件时，请收起后点「给已有草稿补附件」。</span></p>
         </div>
         <div class="attachments">
           <div class="between">
-            <label class="check"><input type="checkbox" id="attachWord">附上原文件</label>
-            <label class="choose-file"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11-8 8a6 6 0 0 1-9-8l8-8a4 4 0 1 1 6 6l-8 8a2 2 0 1 1-3-3l7-7"/></svg>添加附件<input id="extras" multiple type="file"></label>
+            <label class="check"><input type="checkbox" id="attachWord"><span id="attachLabel">附上原文件</span></label>
+            <label class="choose-file"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11-8 8a6 6 0 0 1-9-8l8-8a4 4 0 1 1 6 6l-8 8a2 2 0 1 1-3-3l7-7"/></svg>随稿添加附件<input id="extras" multiple type="file"></label>
           </div>
           <ul id="files"></ul>
+          <div id="attachmentWarning" class="warning" hidden><span id="attachmentReason"></span> <button type="button" id="acceptFiles" class="plain">使用当前选择</button></div>
         </div>
         <div class="save-details">
           <p id="publishLayout" class="hint">请先导入记录。</p>
@@ -196,7 +332,9 @@
           <button class="primary" id="publish" disabled>保存草稿</button>
         </div>
       </div>
-      <section class="sheet report" id="targetPreview" hidden tabindex="-1"><h2>预计改动</h2><dl></dl></section>
+      <section class="sheet report" id="targetPreview" hidden tabindex="-1"><h2>预计改动</h2><dl></dl>
+        <button id="confirmReadback" hidden>我已在鹰谷核对，允许手动更新此页</button>
+      </section>
       <section class="sheet report" id="report" hidden tabindex="-1">
         <h2 id="reportTitle"></h2><p id="reportLine"></p>
         <details><summary>查看回读详情</summary><dl></dl></details>
@@ -208,16 +346,174 @@
     </section>
   </main>
 
+  <input id="appendPicker" type="file" multiple hidden aria-label="选择要补充的附件">
+  <dialog id="appendDialog" aria-labelledby="appendHeading">
+    <div class="between"><h2 id="appendHeading">给已有草稿补附件</h2><button class="quiet" id="closeAppend" autofocus>返回</button></div>
+    <p class="hint">只向鹰谷添加所选文件，保留正文、材料和已有附件。</p>
+    <div id="appendOutcome" hidden>
+      <strong id="appendResult"></strong><p id="appendResultPage"></p>
+      <ul class="append-list" id="appendResults"></ul>
+    </div>
+    <div id="appendPending">
+      <div class="between"><h3 id="appendTotal">本机暂存</h3><button class="plain" id="appendMore">添加文件</button></div>
+      <ul class="append-list" id="appendQueue"></ul>
+      <small id="appendLimits">确认前只存本机。单个不超过 64 MiB，最多 20 个，共 256 MiB。</small>
+    </div>
+    <div id="appendLogin"></div>
+    <div id="appendDestination">
+      <div class="between"><h3>目标草稿</h3><button class="plain" id="appendBrowse">我的草稿</button></div>
+      <input id="appendNumber" aria-label="已有草稿页码" placeholder="输入实验页码" autocomplete="off">
+      <select id="appendDrafts" aria-label="选择已有草稿" hidden></select>
+      <small id="appendHint"></small>
+      <div id="appendPreview" hidden>
+        <strong id="appendPage"></strong><p id="appendTitle"></p>
+        <details id="appendExisting"><summary id="appendExistingCount"></summary><ul id="appendOldFiles"></ul></details>
+      </div>
+    </div>
+    <div id="appendActions">
+      <p role="status" id="appendStatus"></p>
+      <div class="actions">
+        <button id="ackAppend" hidden class="plain">我已在鹰谷核对</button>
+        <button id="checkAppend" class="primary">核对目标草稿</button>
+        <button id="confirmAppend" class="primary" hidden></button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="chooseCopy" aria-labelledby="chooseCopyTitle">
+    <div class="between"><h2 id="chooseCopyTitle">继续哪份工作副本？</h2><button class="quiet" id="cancelCopy" autofocus>取消</button></div>
+    <div id="copyList"></div>
+    <button id="createAnotherCopy" class="plain" type="button" hidden>仍新建一份</button>
+  </dialog>
+  <dialog id="confirmAction" aria-labelledby="actionPrompt">
+    <p id="actionPrompt"></p>
+    <div class="actions"><button id="cancelAction" class="quiet" autofocus>取消</button><button id="acceptAction" class="primary">确认</button></div>
+  </dialog>
+  <dialog id="lastReport" aria-labelledby="lastReportTitle">
+    <div class="between"><h2 id="lastReportTitle">保存回执</h2><button class="quiet" id="closeLastReport">关闭</button></div>
+    <div id="lastReportBody"></div>
+  </dialog>
+  <dialog id="otherWindow" aria-labelledby="otherWindowTitle">
+    <h2 id="otherWindowTitle">另一窗口正在审阅</h2>
+    <p>请在原窗口继续，或关闭原窗口后在这里接着审阅。已保存的修改会保留。</p>
+    <button id="retryWindow" class="primary">原窗口已关闭，继续审阅</button>
+  </dialog>
+  <dialog id="pixelDialog" class="roomy" aria-labelledby="pixelTitle">
+    <div class="between"><h2 id="pixelTitle">原尺寸照片</h2><button class="quiet" id="closePixels">返回核对</button></div>
+    <div id="pixelScroll" tabindex="0" aria-label="可拖动照片查看细节">
+      <div id="pixelImage"><canvas id="pixelCanvas"></canvas><i id="pixelMark" hidden></i></div>
+    </div>
+    <p id="pixelNotice" role="status" class="hint"></p>
+  </dialog>
+  <dialog id="libraryPanel" class="roomy" aria-labelledby="libraryTitle">
+    <div class="between">
+      <div><h2 id="libraryTitle">实验记录库</h2><small class="hint" id="librarySummary"></small></div>
+      <button id="closeLibrary" class="quiet icon" aria-label="关闭记录库">✕</button>
+      <div id="libraryNotice" hidden>
+        <span id="libraryNoticeText" role="status" aria-live="polite"></span>
+        <button id="undoTrash" class="plain" type="button" hidden>撤销</button>
+        <button id="locateTrash" class="plain" type="button" hidden>查看回收站</button>
+      </div>
+    </div>
+    <div class="inbox-box" id="libraryInbox">
+      <div class="between"><div><strong>文件夹投递</strong><p class="hint">每份文档单独放，同一实验的照片放在同一个子文件夹里。</p></div>
+        <div class="inline"><button id="folderButton">打开文件夹</button><button id="scanNow" class="quiet">仅收件</button></div></div>
+      <details id="inboxSetup">
+        <summary>更改投递位置</summary>
+        <label for="inboxPath">本机文件夹</label>
+        <input type="text" id="inboxPath" autocomplete="off" spellcheck="false" placeholder="输入文件夹完整路径">
+        <p class="hint">请选择专用文件夹。下次收件会检查其中已有和新放入的材料，旧位置的记录仍可续审。</p>
+        <p id="inboxState" class="hint"></p>
+        <div class="actions"><button id="defaultInbox" class="plain">恢复默认</button><button id="saveInbox">使用此文件夹</button></div>
+      </details>
+      <button id="prepareWaiting" hidden></button>
+      <p id="scanResult" role="status"></p>
+      <ul id="scanIssues"></ul>
+      <button id="stopPrepare" class="quiet" hidden>停止处理</button>
+    </div>
+    <div class="filters library-filters">
+      <input id="librarySearch" type="search" placeholder="搜索记录标题或文件名" aria-label="搜索记录">
+      <select id="libraryFilter" aria-label="筛选状态"><option value="all">全部记录</option><option value="todo">待审</option><option value="images">图片核对</option><option value="saved">已保存</option><option value="shelved">仅留本机</option><option value="uncertain">待核对回执</option><option id="trashFilter" value="trash" hidden>回收站</option></select>
+    </div>
+    <div id="libraryList"></div>
+    <p class="hint" id="libraryEmpty" hidden>还没有记录。可投递文件，或回到导入页拖入原稿。</p>
+    <details id="batchPanel">
+      <summary>批量新建鹰谷草稿 <span class="hint" id="batchSelection"></span></summary>
+      <p class="hint" id="batchHint">只新建，不覆盖。仅处理通过完整性检查的投递文档。图片、改稿和不确定的回执需单独核对。</p>
+      <div id="batchLogin"></div>
+      <div class="inline"><button id="loadBooks">读取记录本</button><select id="bookPicker" aria-label="所选记录本" disabled><option value="">选择记录本</option></select></div>
+      <div class="actions" id="batchActions"><button id="planBatch">检查所选记录</button></div>
+      <ul id="planItems"></ul>
+      <p id="batchSummary" role="status" hidden></p>
+      <button class="primary" id="confirmBatch" aria-describedby="batchSummary" hidden>确认新建草稿</button>
+    </details>
+    <p id="libraryAlert" role="alert"></p>
+    <details class="backup-box">
+      <summary>备份记录库</summary>
+      <p class="hint">将已入库的原件、版本、问答和附件保存到本机数据的备份文件夹。未入库的投递、账号和 Key 不在其中。</p>
+      <div class="inline"><button id="backupNow" class="plain">备份并校验</button><button id="backupFolder" class="quiet">打开备份文件夹</button></div>
+      <p id="backupState" role="status"></p>
+    </details>
+    <div class="between library-foot"><span>关闭后仍可从核对稿或预览继续</span><span id="libraryVersion"></span></div>
+  </dialog>
+  <dialog id="versionsPanel" aria-labelledby="versionsTitle">
+    <div class="between"><h2 id="versionsTitle">历史版本</h2><button class="quiet icon" id="closeVersions" aria-label="关闭历史版本">✕</button></div>
+    <p class="hint" id="historyLabel"></p>
+    <p class="hint">恢复时不请求 AI 或鹰谷。继续修改会新增版本，旧版本仍保留。</p>
+    <button id="compareReference" class="plain" hidden>与复核参照对比</button>
+    <section id="changePreview" hidden tabindex="-1" aria-live="polite"></section>
+    <div id="versionList"></div>
+    <p id="historyAlert" role="alert"></p>
+  </dialog>
   <dialog id="settings" aria-labelledby="settingsTitle">
-    <div class="between"><h2 id="settingsTitle">设置</h2><button id="closeSettings" class="quiet icon" aria-label="关闭设置"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
-    <label for="aiBase">复旦 CFFF 服务地址</label>
-    <select id="aiBase">
-      <option value="http://console.cfff.fudan.edu.cn/token/v1">http://console.cfff.fudan.edu.cn/token/v1</option>
-      <option value="https://console.cfff.fudan.edu.cn/token/v1">https://console.cfff.fudan.edu.cn/token/v1</option>
-    </select>
-    <p class="hint" id="addressHint"></p>
-    <p class="hint">“记住”会在当前系统账号下加密保存 Key。共享电脑请勿点击，使用后关闭助手。</p>
-    <details id="rulesPanel"><summary>AI 整理规则与工具</summary>
+    <div class="between"><h2 id="settingsTitle">更多</h2><button id="closeSettings" class="quiet icon" aria-label="关闭设置"><svg class="glyph" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
+    <details id="networkSettings">
+      <summary>自选 API <span id="apiState" class="hint">未启用</span></summary>
+      <p class="hint" id="serviceIntro">投递默认由 WorkBuddy 整理。这里的设置仅用于你在此窗口手动发起的识图、整理和修改。</p>
+      <div id="apiFields">
+        <label for="aiBase">API 基础地址</label>
+        <input id="aiBase" type="url" list="apiAddresses" placeholder="https://api.example.com/v1" maxlength="512" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="addressHint">
+        <datalist id="apiAddresses"></datalist>
+        <p id="addressHint" class="hint"></p>
+        <div id="keyField">
+          <label for="aiKey">API Key</label>
+          <div class="input-action" id="enterKey">
+            <input id="aiKey" type="password" autocomplete="off" spellcheck="false" maxlength="8192" placeholder="输入此地址对应的 Key" aria-describedby="keyInfo">
+            <button class="quiet" id="clearApiKey" type="button">清空</button>
+            <button class="plain" id="rememberKey" type="button" hidden>记住</button>
+          </div>
+          <div id="storedKey" hidden><span id="keySource">本机已记住</span><button id="forgetKey" type="button" class="quiet">忘记</button></div>
+          <p id="keyInfo" class="hint"></p>
+        </div>
+        <div id="modelField">
+          <label for="aiModel" id="modelLabel">文字模型</label>
+          <div class="input-action">
+            <input id="aiModel" type="text" list="apiModels" maxlength="200" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="输入模型 ID 或读取列表">
+            <button id="models" type="button" class="plain">读取模型</button>
+          </div>
+          <datalist id="apiModels"></datalist>
+        </div>
+        <label for="aiVisionModel">图片模型 <span class="hint">可选</span></label>
+        <input id="aiVisionModel" type="text" list="apiModels" maxlength="200" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="留空时使用文字模型">
+        <div id="effortField">
+          <label for="aiEffort">思考强度</label>
+          <select id="aiEffort"><option value="auto">自动</option></select>
+        </div>
+        <p class="hint" id="serviceHint">使用时会向所填地址发送正文、相关问答或整张图片副本，请确认资料允许发送。服务商可能收费。</p>
+      </div>
+      <label hidden id="deviceChoice"><input type="checkbox" id="keepService" checked>在此设备记住</label>
+      <button id="resetBrokenProfile" class="quiet" type="button" hidden>清除无法读取的设置</button>
+      <p class="hint" id="apiNotice" role="status"></p>
+      <div class="actions"><button id="skipProvider" class="quiet" type="button" hidden>仅本机预览</button><button id="useCustomApi" type="button" class="primary" aria-pressed="false">本窗口启用</button></div>
+    </details>
+    <div id="reviewExtras" hidden>
+      <button id="startImport" class="quiet">手动导入</button>
+      <button id="addReviewNotes" class="quiet">补充说明</button>
+      <button id="shelfDraft" hidden class="quiet">移出待审，保留本机</button>
+      <button id="setupGuide" class="quiet">查看定时设置指令</button>
+      <button id="apiChat" class="quiet">用自选 API 改稿</button>
+      <button id="apiReorganize" class="quiet">用自选 API 重新整理</button>
+    </div>
+    <details id="rulesPanel"><summary>自选 API 的整理规则与工具</summary>
       <select id="ruleView" aria-label="查看规则或工具">
         <option value="agent">通用规则 · agent.md</option>
         <option value="skill">整理技能 · SKILL.md</option>

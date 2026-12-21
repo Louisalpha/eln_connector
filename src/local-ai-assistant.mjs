@@ -4,165 +4,17 @@ import { isDeepStrictEqual } from 'node:util';
 import { blocksToBundle, bundleToBlocks, extractTemplateSummary } from './record-blocks.mjs';
 import { prepareRecordTools, runRecordSkill, skillFile } from './record-tools.mjs';
 import { emitLog } from './runtime-logger.mjs';
+import { imageMessages, visionModel as campusVisionModel } from './image-review.mjs';
 import { AiError, maxAutoWaitMs, maxResponse, parseJson, readResponse, withReasoning } from './ai-transport.mjs';
 export { AiError };
 import { allBlocks, bySection, chatScopes, editorFields, lineRole, nativeGroups, nativeRole, sectionHeading, sections, sectionLabels, sectionSpecs } from './record-sections.mjs';
-import { isIPv4, isIPv6 } from 'node:net';
+import { apiBase, DEFAULT_ALLOWED_AI_BASE_URLS, networkConfig, networkError, pinAddress } from './network-ai.mjs';
+export { DEFAULT_ALLOWED_AI_BASE_URLS, isPrivateAiAddress, normalizeAllowedAiBaseUrl, normalizeAllowedAiBaseUrls } from './network-ai.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// 可在此维护默认内置的学校 / 机构受信任 AI API 地址白名单；本机与局域网私网地址始终默认允许。
-export const DEFAULT_ALLOWED_AI_BASE_URLS = Object.freeze([
-  'http://console.cfff.fudan.edu.cn/token/v1',
-  'https://console.cfff.fudan.edu.cn/token/v1',
-]);
-
-const forbiddenTarget = () => new AiError('AI 服务必须使用本机、局域网地址，或已加入白名单的学校 / 机构地址。');
-const invalidAllowlistEntry = () => new AiError('白名单地址必须为有效的 http:// 或 https:// 地址，且不能包含通配符、账号密码或查询参数。');
-const invalidAllowlistList = () => new AiError('AI 地址白名单格式无效，应为不超过 64 条有效地址的数组。');
-const networkError = () => new AiError('无法连接 AI 服务或连接已中断，请检查网络与服务地址。','NETWORK');
 const cancelled = () => new AiError('已停止整理，已完成的修改已保留。', 'ABORTED');
-
-export function isPrivateAiAddress(address) {
-  if (address === '::1') return true;
-  if (!isIPv4(address)) return false;
-  const [a, b] = address.split('.').map(Number);
-  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
-function isStrictIPv4(host) {
-  const parts = host.split('.');
-  return parts.length === 4 && parts.every(part => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
-}
-
-function expandIPv6(address) {
-  if (typeof address !== 'string' || !address || address.includes('%')) return null;
-  const halves = address.split('::');
-  if (halves.length > 2) return null;
-  const parsePart = (part, allowIPv4Tail) => {
-    if (!part) return [];
-    const tokens = part.split(':');
-    const groups = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (allowIPv4Tail && i === tokens.length - 1 && token.includes('.')) {
-        if (!isStrictIPv4(token)) return null;
-        const [a, b, c, d] = token.split('.').map(Number);
-        groups.push((a << 8) | b, (c << 8) | d);
-      } else if (/^[0-9a-f]{1,4}$/i.test(token)) {
-        groups.push(Number.parseInt(token, 16));
-      } else {
-        return null;
-      }
-    }
-    return groups;
-  };
-  const head = parsePart(halves[0], halves.length === 1);
-  if (!head) return null;
-  if (halves.length === 1) return head.length === 8 ? head : null;
-  const tail = parsePart(halves[1], true);
-  if (!tail || head.length + tail.length >= 8) return null;
-  return [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail];
-}
-
-function isRoutableAiAddress(address) {
-  if (isPrivateAiAddress(address)) return true;
-  if (isIPv4(address)) {
-    const [a, b] = address.split('.').map(Number);
-    return a !== 0 && !(a === 169 && b === 254) && a < 224;
-  }
-  if (isIPv6(address)) {
-    const groups = expandIPv6(address);
-    if (!groups || groups.every(group => group === 0)) return false;
-    if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xff00) === 0xff00) return false;
-    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 &&
-        groups[4] === 0 && groups[5] === 0xffff) {
-      const ipv4 = [(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff].join('.');
-      return isRoutableAiAddress(ipv4);
-    }
-    return true;
-  }
-  return false;
-}
-
-function parseEndpoint(raw, errorFactory) {
-  if (typeof raw !== 'string') throw errorFactory();
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512) throw errorFactory();
-  // Check the authority before WHATWG URL normalizes integer, hex and octal IPv4 spellings.
-  const match = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::([0-9]+))?(\/[a-z0-9_./-]*)?$/i.exec(trimmed);
-  if (!match) throw errorFactory();
-  if (match[2] !== undefined && (/^0/.test(match[2]) || Number(match[2]) > 65535)) throw errorFactory();
-  const rawPath = match[3] || '';
-  if (rawPath.includes('//') || rawPath.split('/').some(segment => segment === '.' || segment === '..')) {
-    throw errorFactory();
-  }
-  const hostname = match[1].toLowerCase();
-  const ipv4 = isStrictIPv4(hostname);
-  const labels = hostname.split('.');
-  if (hostname !== '[::1]' && !ipv4) {
-    const validDomain = labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
-      !/^(?:0x[0-9a-f]+|\d+)$/i.test(hostname) && !(labels.length > 1 && /^\d+$/.test(labels.at(-1)));
-    if (!validDomain) throw errorFactory();
-  }
-  let url;
-  try { url = new URL(trimmed); } catch { throw errorFactory(); }
-  if ((url.protocol !== 'http:' && url.protocol !== 'https:') ||
-      url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '' ||
-      url.hostname !== hostname) {
-    throw errorFactory();
-  }
-  const pathPrefix = url.pathname.replace(/\/+$/, '');
-  return { url, hostname, labels, ipv4, pathPrefix };
-}
-
-export function normalizeAllowedAiBaseUrl(raw) {
-  const { url, hostname, ipv4, pathPrefix } = parseEndpoint(raw, invalidAllowlistEntry);
-  if (ipv4 && !isRoutableAiAddress(hostname)) throw invalidAllowlistEntry();
-  return url.origin + pathPrefix;
-}
-
-export function normalizeAllowedAiBaseUrls(list) {
-  if (!Array.isArray(list) || list.length > 64) throw invalidAllowlistList();
-  const seen = new Set();
-  for (const item of list) seen.add(normalizeAllowedAiBaseUrl(item));
-  return Object.freeze([...seen]);
-}
-
-function parseAllowlistRules(allowedBaseUrls) {
-  return normalizeAllowedAiBaseUrls(allowedBaseUrls).map(entry => {
-    const parsed = new URL(entry);
-    return { origin: parsed.origin, pathPrefix: parsed.pathname.replace(/\/+$/, '') };
-  });
-}
-
-function apiBase(raw, allowlistRules = []) {
-  const { url, hostname, labels, ipv4, pathPrefix } = parseEndpoint(raw, forbiddenTarget);
-  const prefix = pathPrefix.endsWith('/v1') ? pathPrefix : pathPrefix + '/v1';
-  url.pathname = prefix + '/';
-  const allowPublicDns = allowlistRules.some(rule =>
-    url.origin === rule.origin &&
-    (rule.pathPrefix === '' || prefix === rule.pathPrefix || prefix.startsWith(rule.pathPrefix + '/')));
-  if (!allowPublicDns) {
-    const named = !ipv4 && (labels.length === 1 || labels.at(-1) === 'local');
-    if (hostname !== '[::1]' && !isPrivateAiAddress(hostname) && !named) throw forbiddenTarget();
-  }
-  return { url, allowPublicDns };
-}
-
-async function pinAddress(host, resolve, allowPublicDns = false) {
-  if (allowPublicDns ? isRoutableAiAddress(host) : isPrivateAiAddress(host)) {
-    return [{ address: host, family: isIPv6(host) ? 6 : 4 }];
-  }
-  if (isIPv4(host) || isIPv6(host)) throw forbiddenTarget();
-  let records;
-  try { records = await resolve(host, { all: true, verbatim: true }); }
-  catch { throw networkError(); }
-  const validAddress = allowPublicDns ? isRoutableAiAddress : isPrivateAiAddress;
-  if (!Array.isArray(records) || !records.length || records.some(record =>
-    !record || !validAddress(record.address) ||
-    record.family !== (isIPv6(record.address) ? 6 : 4))) throw forbiddenTarget();
-  return records.map(({ address, family }) => ({ address, family }));
-}
+const missingModel = purpose => new AiError(purpose==='followup'
+  ? '未找到可用于追问的校内模型。' : '未找到可用的 AI 模型。','INVALID_MODEL');
 
 const entities = {amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'"};
 function plain(text) {
@@ -880,6 +732,41 @@ export function createRecordSession(source) {
   return current();
 }
 
+export function readOnlyMessage(message) {
+  // A model can answer an information request and still attach an unsolicited edit.
+  // Explicit read-only phrasing must win over any generated patch payload.
+  const clauses = message.split(/[，,。！？!?；;\n]|然后|并且|(?<!合)并/).map(s=>s.trim());
+  const noEdits = clauses.some(s=>/(?:不要|无需|不必|请勿)(?:修改|改动|编辑|调整)(?:本文档|文档|稿件|草稿|本稿|原稿|原文|正文|记录|任何内容)?$/.test(s));
+  const diagnostic = /^(?:(?:请|帮我|先|再|仅|只|一下)\s*)*(?:检查|核对|审阅|解释|说明|分析|查看|回答)/;
+  const editVerb = /改成|改为|修改|整理|新增|改写|调整|删除|移动|转为|替换|润色|应用|采纳|执行|移到|挪到|放到|归入|归到|合并|拆分|补充|添加|重排|排版/;
+  const requestsEdit = clauses.some(s=>!diagnostic.test(s) && !/(?:不要|无需|不必|请勿|是否|需要.*吗|请问|为什么|为何|如何|怎么|哪些|哪一)/.test(s) && editVerb.test(s));
+  const asksQuestion = /^(?:请问|为什么|为何|如何|怎么|哪里|哪一|what\b|why\b|where\b)|[？?]/i.test(message.trim());
+  const asksOnlyForAnswer = clauses.some(s=>diagnostic.test(s)) || /(?:仅|只)(?:需|想|要|用)?(?:问|解释|回答|说明|分析|查看)/.test(message);
+  return noEdits || !requestsEdit && (asksOnlyForAnswer || asksQuestion);
+}
+
+export function editableOutline(bundle, targetBlockIds=[], scope='all') {
+  const doc=bundleToBlocks(bundle);
+  return numberedOutline(doc,new Set(targetBlockIds),scope);
+}
+
+// WorkBuddy supplies the same operations as the optional model adapter. Keep
+// both paths on the editor's typed blocks and its sanitising compiler.
+export function reviseRecord(bundle,{message,patches,scope='all',targetBlockIds=[]}) {
+  if (typeof message!=='string' || !message.trim() || !Array.isArray(patches) ||
+      patches.length>100 || !chatScopes.includes(scope) || !Array.isArray(targetBlockIds)) throw dataError();
+  if (readOnlyMessage(message) || !patches.length) return {bundle,appliedCount:0,warnings:[]};
+  const doc=bundleToBlocks(bundle);
+  const mentions=Array.from(message.matchAll(/@([AODPRCF][1-9]\d*)\b/gi),m=>m[1].toUpperCase());
+  const targets=new Set(targetBlockIds.length?targetBlockIds:mentions);
+  const ids=new Set(allBlocks(doc).map(b=>b.id));
+  if ([...targets].some(id=>!ids.has(id))) throw dataError();
+  const {appliedCount,warnings}=applyPatches(doc,patches,scope,targets);
+  if (!appliedCount || warnings.length) return {bundle,appliedCount:0,warnings};
+  const result=blocksToBundle(doc,bundle);
+  return {...result,appliedCount,warnings:result.warnings??[]};
+}
+
 function numberedOutline(doc, targets, scope) {
   const entries = sections.flatMap(section=>doc[section+'Blocks'].map(b=>({section, b})));
   const materials = JSON.stringify(doc.materialsRows);
@@ -967,12 +854,15 @@ function applyPatches(doc, patches, scope, targets) {
   return {appliedCount,warnings:[...new Set(warnings)]};
 }
 
-export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '', model = '',
-  workflow = 'classic', reasoningEffort = 'auto',
-  allowedBaseUrls = DEFAULT_ALLOWED_AI_BASE_URLS, resolve = lookup,
-  onLog: configuredLog, rememberSecret: configuredRemember} = {},
-  {idleTimeoutMs = 120000, requestTimeoutMs = Math.max(600000,idleTimeoutMs*3),
-    onLog = configuredLog, rememberSecret = configuredRemember, retrySleep = delay} = {}) {
+export function createLocalAiAssistant(configuration = {},
+  {idleTimeoutMs = 120000, imageIdleTimeoutMs = Math.max(idleTimeoutMs,360000), requestTimeoutMs = Math.max(600000,idleTimeoutMs*3),
+    onLog = configuration.onLog, rememberSecret = configuration.rememberSecret, retrySleep = delay} = {}) {
+  const externalProvider = configuration.provider === 'external';
+  const {enabled = true, baseUrl = '', apiKey = '', model = '', workflow = 'classic',
+    reasoningEffort = 'auto', allowedBaseUrls = DEFAULT_ALLOWED_AI_BASE_URLS,
+    visionModel: externalVisionModel} = externalProvider ? networkConfig(configuration) : configuration;
+  const visionModel = externalProvider ? externalVisionModel : configuration.explicitVisionModel ?? campusVisionModel;
+  const {resolve = lookup} = configuration;
   if (typeof rememberSecret === 'function' && typeof apiKey === 'string' && apiKey) rememberSecret(apiKey);
   const active = enabled === true && typeof baseUrl === 'string' && baseUrl.trim().length > 0;
   function track(operation, task, metrics) {
@@ -999,11 +889,14 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   }
   async function attempt(operation, resource, payload, external, delta, batch) {
     if (external?.aborted) throw cancelled();
-    const { url: base, allowPublicDns } = apiBase(baseUrl.trim(), parseAllowlistRules(allowedBaseUrls));
+    const { url: base, allowPublicDns } = apiBase(baseUrl.trim(), allowedBaseUrls);
     if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey)) throw new AiError('AI API Key 格式错误。');
     const controller = new AbortController();
     const signal = external ? AbortSignal.any([external, controller.signal]) : controller.signal;
-    const timer = setTimeout(() => controller.abort(), idleTimeoutMs);
+    // Vision requests are non-streaming. A single handwritten page
+    // can take longer than the usual two-minute idle window for text.
+    const idleMs=operation==='image' && payload?.model===visionModel?imageIdleTimeoutMs:idleTimeoutMs;
+    const timer = setTimeout(() => controller.abort(), idleMs);
     const deadline = setTimeout(() => controller.abort('deadline'), requestTimeoutMs);
     let abort;
     // DNS lookup itself is not abortable; release the caller even if the resolver stalls.
@@ -1022,7 +915,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       if (external?.aborted) throw cancelled();
       if (controller.signal.aborted) throw new AiError(controller.signal.reason==='deadline'
         ? '本次 AI 请求超过 '+Math.ceil(requestTimeoutMs/1000)+' 秒，本批未应用。'
-        : 'AI 服务连续 '+Math.ceil(idleTimeoutMs/1000)+' 秒未返回数据，请检查模型状态。','TIMEOUT');
+        : 'AI 服务连续 '+Math.ceil(idleMs/1000)+' 秒未返回数据，请检查模型状态。','TIMEOUT');
       throw error instanceof AiError ? error : networkError();
     } finally {
       clearTimeout(timer);
@@ -1032,9 +925,12 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
   }
   const omitted = new Set();
   const campus = active && DEFAULT_ALLOWED_AI_BASE_URLS.includes(baseUrl.trim().replace(/\/+$/,'').toLowerCase());
-  async function selectModel(signal, previous) {
+  async function selectModel(signal, previous, purpose) {
+    // A resumed task may have started on campus. Its model ID is not a valid
+    // substitute for the explicitly configured model at a different provider.
+    if (externalProvider) return model;
     if (previous?.selected || model?.trim()) return previous?.selected || model.trim();
-    const models = await listModels({signal});
+    const models = await listModels({signal,purpose});
     const preferred = campus && ['deepseek-v4-flash','glm-5.3-flash'].find(id=>models.includes(id));
     return preferred || models[0];
   }
@@ -1068,12 +964,14 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
       }
     }
   }
-  const listModels = track('models', async ({signal} = {}) => {
+  const listModels = track('models', async ({signal,purpose} = {}) => {
     if (!active) return [];
     const json = await api('models','models', undefined, signal);
-    if (!Array.isArray(json?.data)) throw new AiError('无法读取 AI 模型列表。');
-    return [...new Set(json.data.map(item=>item?.id).filter(id=>typeof id==='string' && id.trim() &&
+    if (!Array.isArray(json?.data)) throw new AiError('无法读取 AI 模型列表。','INVALID_MODEL');
+    const models = [...new Set(json.data.map(item=>item?.id).filter(id=>typeof id==='string' && id.trim() &&
       (!apiKey || !id.includes(apiKey)) && !/[\x00-\x1f\x7f]/.test(id)))];
+    if (!models.length) throw missingModel(purpose);
+    return models;
   }, ids => ({count:ids.length}));
   async function organizeDetailed(bundle, {signal, onProgress = () => {}, onCheckpoint, resumeFrom} = {}) {
     const source = resumeFrom?.source ?? bundle;
@@ -1088,7 +986,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     let result = bundle;
     if (total) {
       const selected = await selectModel(signal,resumeFrom);
-      if (typeof selected !== 'string' || !selected.trim()) throw new AiError('未找到可用的 AI 模型。');
+      if (typeof selected !== 'string' || !selected.trim()) throw missingModel();
       for (let i = resumeFrom?.next ?? 0; i < batches.length;) {
         const batch = batches[i];
         if (signal?.aborted) throw cancelled();
@@ -1146,7 +1044,7 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     if (signal?.aborted) throw cancelled();
     if (!active) throw new AiError('请先启用并配置允许的 AI 服务地址。');
     const selected = await selectModel(signal,resumeFrom);
-    if (!selected) throw new AiError('未找到可用的 AI 模型。');
+    if (!selected) throw missingModel();
     const rules = agentRules?.trim() || await readFile(new URL('../prompts/agent.md',import.meta.url),'utf8');
     const summary = referenceTemplate ? extractTemplateSummary(referenceTemplate) : '';
     const useSkill=operation==='structure' && !routingOnly && ['skill','hybrid','adaptive'].includes(workflow);
@@ -1271,24 +1169,33 @@ export function createLocalAiAssistant({enabled = true, baseUrl = '', apiKey = '
     const answer = await ask({message, scope:nativeGroups[scope] ?? scope, targetBlockIds:[...targets], history:context, outline:numberedOutline(doc,targets,scope)});
     const reply = expectText(answer.reply);
     if (!Array.isArray(answer.patches)) throw dataError();
-    // A model can answer an information request and still attach an unsolicited edit.
-    // Explicit read-only phrasing must win over any generated patch payload.
-    const clauses = message.split(/[，,。！？!?；;\n]|然后|并且|(?<!合)并/).map(s=>s.trim());
-    const noEdits = clauses.some(s=>/(?:不要|无需|不必|请勿)(?:修改|改动|编辑|调整)(?:本文档|文档|稿件|草稿|本稿|原稿|原文|正文|记录|任何内容)?$/.test(s));
-    const diagnostic = /^(?:(?:请|帮我|先|再|仅|只|一下)\s*)*(?:检查|核对|审阅|解释|说明|分析|查看|回答)/;
-    const editVerb = /改成|改为|修改|整理|新增|改写|调整|删除|移动|转为|替换|润色|应用|采纳|执行|移到|挪到|放到|归入|归到|合并|拆分|补充|添加|重排|排版/;
-    const requestsEdit = clauses.some(s=>!diagnostic.test(s) && !/(?:不要|无需|不必|请勿|是否|需要.*吗|请问|为什么|为何|如何|怎么|哪些|哪一)/.test(s) && editVerb.test(s));
-    const asksQuestion = /^(?:请问|为什么|为何|如何|怎么|哪里|哪一|what\b|why\b|where\b)|[？?]/i.test(message.trim());
-    const asksOnlyForAnswer = clauses.some(s=>diagnostic.test(s)) || /(?:仅|只)(?:需|想|要|用)?(?:问|解释|回答|说明|分析|查看)/.test(message);
-    const readOnly = noEdits || !requestsEdit && (asksOnlyForAnswer || asksQuestion);
+    const readOnly=readOnlyMessage(message);
     const {appliedCount,warnings} = applyPatches(doc,readOnly ? [] : answer.patches,scope,targets);
     if (options.signal?.aborted) throw cancelled();
     if (!appliedCount) return {reply,bundle,blocks:doc,appliedCount,warnings};
     const result = blocksToBundle(doc,bundle);
     return {...result,reply,appliedCount,warnings:[...new Set([...warnings,...result.warnings])]};
   }
+  async function reviewImage(input,{signal}={}) {
+    const seeing=Boolean(input.pages?.length);
+    if (!active || (!campus && !externalProvider) || !apiKey) throw new AiError('请先配置校内服务和 Key。');
+    const selected=seeing?visionModel:await selectModel(signal,undefined,'followup');
+    if (!selected) throw missingModel('followup');
+    // Re-sending a private image requires another explicit action. Do not
+    // use the text organizer's transport retries, tooling or chat history.
+    const payload={model:selected,stream:false,messages:imageMessages(input)};
+    const json=await attempt('image','chat/completions',payload,signal);
+    const raw=json?.choices?.[0]?.message?.content;
+    const result=firstJson(raw);
+    if (!result || typeof result!=='object' || Array.isArray(result) || raw.includes(apiKey) ||
+        JSON.stringify(result).includes(apiKey) || json.choices[0].message.tool_calls?.length) {
+      throw new AiError((externalProvider?'外部':'校内')+'模型未返回有效的图片核对结果，请重试或手动核对。','INVALID_STRUCTURE');
+    }
+    return result;
+  }
   const polish = track('polish',organizeDetailed,({summary})=>({count:summary.total,keptCount:summary.kept_original}));
   return {listModels, organizeDetailed:polish,
+    reviewImage:track('image',reviewImage,r=>({count:r.questions?.length??0})),
     structureDetailed:track('structure',structureDetailed,r=>({warningCount:r.warnings.length})),
     chatRevise:track('chat',chatRevise,r=>({warningCount:r.warnings.length,appliedCount:r.appliedCount})),
     async organize(bundle, options) { return (await polish(bundle, options)).bundle; }};

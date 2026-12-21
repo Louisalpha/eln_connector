@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { open, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { createInElnClient, recordId } from './ineln-protocol.mjs';
+import { checkWriteResult, createInElnClient, recordId } from './ineln-protocol.mjs';
 import { MfaRequiredError } from './ineln-auth.mjs';
 import { htmlElements, htmlText, parseHtml } from './ineln-view.mjs';
 import { emitLog, logExtension } from './runtime-logger.mjs';
 
-const chunkSize = 33554432;
+export const chunkSize = 33554432;
 const form = fields => new URLSearchParams(fields);
 const pageNumber = /^[\p{L}\d][\p{L}\d._-]{0,127}$/u;
 const pageInText = /\b[A-Za-z]*\d{2,}(?:-\d+)+\b/;
@@ -173,7 +173,35 @@ export async function uploadAttachment(client, relayId, file, options = {}) {
   }
 }
 
-async function transferAttachment(client, relayId, file, {pollDelayMs=500, maxPolls=60, boundFileIds}) {
+// Some responses contain only an acknowledgement. If they do echo a file
+// identity, it must belong to this upload, including on merge and poll.
+export function checkAppendFile(info,{relayId,fileId,fileName,fileSize,fileFlag}) {
+  if (!info || typeof info !== 'object') return;
+  for (const [key,expected] of Object.entries({parent_id:relayId,parentId:relayId,file_id:fileId,fileId,file_name:fileName,
+    fileName,file_size:fileSize,fileSize,fileFlag})) {
+    if (expected==null || info[key]==null) continue;
+    if (!(typeof info[key]==='string'||(Number.isSafeInteger(info[key])&&['parent_id','parentId','file_id','fileId','file_size','fileSize'].includes(key))) ||
+        String(info[key])!==String(expected))
+      throw new Error('附件回执与本次上传不符。');
+  }
+}
+
+function checkAppendReply(reply,expected,log,polling=false) {
+  if ([false,0,'0','false'].includes(reply?.data)) throw new Error('附件上传未成功。');
+  for (const part of [reply,reply?.data,log]) {
+    if (!part || typeof part!=='object') continue;
+    // verify-file uses a separate numeric state for merge-in-progress and done.
+    checkWriteResult(part,{mergePoll:polling&&part===reply.data});
+    checkAppendFile(part,expected);
+    if (part.fileInfo) {
+      checkAppendFile(part.fileInfo,expected);
+      if (part.fileInfo.id!=null && recordId(part.fileInfo.id)!==expected.fileId)
+        throw new Error('附件编号不一致。');
+    }
+  }
+}
+
+async function transferAttachment(client, relayId, file, {pollDelayMs=500, maxPolls=60, boundFileIds, integrity}) {
   const {fileName, fileSize, lastModified, mimeType} = file;
   const chunks = Math.max(1, Math.ceil(fileSize / chunkSize));
   const fileFlag = createHash('md5').update(lastModified + ' ' + fileName + ' ' + fileSize).digest('hex');
@@ -186,9 +214,11 @@ async function transferAttachment(client, relayId, file, {pollDelayMs=500, maxPo
   };
   try {
     await unchanged();
-    const {data} = await client.requestDraftRoute('upload/create-log', {body:payload});
-    const log = data?.[fileFlag];
+    if (integrity) await integrity.beforeWrite();
+    const receipt = await client.requestDraftRoute('upload/create-log', {body:payload});
+    const log = receipt.data?.[fileFlag];
     const fileId = recordId(log?.fileInfo?.id);
+    const expected = {relayId,fileId,fileName,fileSize,fileFlag};
     if (boundFileIds?.has(fileId)) throw new Error('Upload did not allocate a new attachment ID. Check the draft attachments.');
     const parts = log?.notUploaded;
     if (!Array.isArray(parts) || log?.status == null || Number(log.status) < 0 || (log.fileInfo.file_name && log.fileInfo.file_name !== fileName))
@@ -196,6 +226,14 @@ async function transferAttachment(client, relayId, file, {pollDelayMs=500, maxPo
     const indexes = parts.map(n => /^\d+$/.test(String(n)) ? Number(n) : -1);
     if (indexes.some(n => !Number.isSafeInteger(n) || n < 0 || n >= chunks) || new Set(indexes).size !== indexes.length)
       throw new Error('服务端返回了无效的分块索引。');
+    if (integrity) {
+      await integrity.allocated(fileId);
+      checkAppendReply(receipt,expected,log);
+      // The upload ticket uses name, size and mtime, not a content hash.
+      // An append cannot vouch for a skipped chunk from another request.
+      if (indexes.length !== chunks || ![1,'1'].includes(log.status) ||
+          parts.some(n => !['number','string'].includes(typeof n))) throw new Error('无法核对已传分块。');
+    }
     for (const index of indexes) {
       const length = Math.min(chunkSize, fileSize - index * chunkSize);
       const buffer = Buffer.alloc(length);
@@ -204,20 +242,30 @@ async function transferAttachment(client, relayId, file, {pollDelayMs=500, maxPo
         if (!bytesRead) throw new Error('无法读完整附件分块。');
         offset += bytesRead;
       }
+      if (integrity) {
+        if (createHash('sha256').update(buffer).digest('hex') !== integrity.hashes[index]) throw new Error('所选文件已变化。');
+        await integrity.beforeWrite();
+      }
       const part = new FormData();
       const metadata = {id:'WU_FILE_0', name:fileName, fileType:mimeType, lastModifiedDate:new Date(lastModified).toUTCString(),
         lastModified, size:fileSize, type:'2', from:'moduleFile', chunkSize, fileFlag, fileId};
       if (chunks > 1) Object.assign(metadata, {chunks, chunk:index});
       for (const [key, value] of Object.entries(metadata)) part.set(key, String(value));
       part.set('file', new Blob([buffer], {type:mimeType}), fileName);
-      await client.requestDraftRoute('upload/upload-file', {body:part});
+      const uploaded = await client.requestDraftRoute('upload/upload-file', {body:part});
+      if (integrity) checkAppendReply(uploaded,expected);
     }
     await unchanged();
     if (chunks > 1) {
-      await client.requestDraftRoute('upload/merge-chunks', {body:form({fileId})});
+      if (integrity) await integrity.beforeWrite();
+      const merged = await client.requestDraftRoute('upload/merge-chunks', {body:form({fileId})});
+      if (integrity) checkAppendReply(merged,expected);
       for (let attempt=0; attempt < maxPolls; attempt++) {
         const reply = await client.requestDraftRoute('upload/verify-file', {body:form({fileId})});
-        if (Number(reply.data?.status) === 4) return {fileId, fileName};
+        if (integrity) checkAppendReply(reply,expected,undefined,true);
+        const status = reply.data?.status;
+        if (integrity && ![3,'3',4,'4'].includes(status)) throw new Error('无法核对附件合并状态。');
+        if (Number(status) === 4) return {fileId, fileName};
         if (attempt+1 < maxPolls) await pause(pollDelayMs);
       }
       throw new Error('附件分块合并未在时限内完成。');

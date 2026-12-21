@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "ineln": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "--disable-warning=ExperimentalWarning",
+        "${PLUGIN_ROOT}/scripts/start.mjs"
+      ],
+      "env": { "NODE_OPTIONS": "", "NODE_PATH": "" }
+    }
+  }
+}

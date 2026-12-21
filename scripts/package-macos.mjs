@@ -3,22 +3,25 @@ import {lstatSync,mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {inflateRawSync} from 'node:zlib';
-import {PORTABLE_SOURCES} from './build-portable-dist.mjs';
+import {desktopFiles} from './runtime-files.mjs';
 import {createZipBuffer,inspectZipBuffer,MAC_FOLDER} from './release-zip.mjs';
 
 const root=realpathSync(fileURLToPath(new URL('..',import.meta.url)));
+const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
 // The Mac package uses the installed Node 24 runtime and the user's Keychain.
 // Keep an explicit file list and never walk a working directory into the ZIP.
 export const macFiles=Object.freeze([
-  'Start-InELN.command','launcher/keychain.js','docs/macOS.md','src/har-schema-sanitizer.mjs',
-  ...PORTABLE_SOURCES.filter(f=>!f.startsWith('docs/')),
+  'Start-InELN.command','docs/macOS.md','src/har-schema-sanitizer.mjs','src/ineln-mcp-server.mjs',
+  ...desktopFiles.filter(name=>!name.endsWith('.ps1')),
 ]);
 
 export function buildMacArchive() {
   const entries=macFiles.map(file=>{
-    const filename=path.join(root,file);
-    if (!lstatSync(filename).isFile() || realpathSync(filename)!==filename) throw Error('打包源文件必须是项目内的普通文件。');
-    const data=Buffer.from(readFileSync(filename,'utf8').replaceAll('\r\n','\n'));
+    const filename=path.resolve(root,file);
+    if (!filename.startsWith(root+path.sep) || !lstatSync(filename).isFile() || realpathSync(filename)!==filename)
+      throw Error('打包源文件必须是项目内的普通文件。');
+    const raw=readFileSync(filename);
+    const data=file.endsWith('.png')?raw:Buffer.from(decoder.decode(raw).replaceAll('\r\n','\n'));
     if (file.endsWith('.command') && !data.toString().startsWith('#!/bin/zsh\n')) throw Error('启动脚本格式无效。');
     return {name:MAC_FOLDER+'/'+file,data};
   });
@@ -36,9 +39,9 @@ export function buildMacArchive() {
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url) {
   const bytes=buildMacArchive();
-  const dir=path.join(root,'downloads');
+  const dir=path.join(root,'dist');
   mkdirSync(dir,{recursive:true});
-  const filename=path.join(dir,MAC_FOLDER+'.zip');
+  const filename=path.join(dir,MAC_FOLDER+'-source.zip');
   const prior=lstatSync(filename,{throwIfNoEntry:false});
   if (realpathSync(dir)!==dir || (prior && (!prior.isFile() || prior.nlink!==1))) throw Error('输出位置异常。');
   writeFileSync(filename,bytes);

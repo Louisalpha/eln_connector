@@ -77,7 +77,7 @@ function moduleMarkup(component, state) {
 }
 
 // All traffic passes through Request.formData(), including on hosts where listening is prohibited.
-async function transport(t, handler) {
+export async function transport(t, handler) {
   let origin;
   const server = createServer(async (incoming, outgoing) => {
     try {
@@ -198,6 +198,60 @@ export function makeMock({
 export async function startMock(t, options) {
   const { state, handle } = makeMock(options);
   return { state, ...await transport(t, handle) };
+}
+
+// One in-memory attachment relay per synthetic page. The caller owns page
+// creation and the original handle still processes all editor and save routes.
+export function makeAttachmentEcho({files,handle}) {
+  if(!(files instanceof Map) || typeof handle!=='function')throw TypeError('Expected a synthetic file map and page handler.');
+  const expected=new Map();
+  for(const [name,bytes] of files) {
+    if(typeof name!=='string' || !name || /[\0-\x1f\\/]/.test(name) ||
+       !Buffer.isBuffer(bytes) || bytes.length>=4*1024*1024)throw TypeError('Expected a small synthetic attachment.');
+    expected.set(name,Buffer.from(bytes));
+  }
+  const allocated=new Map(),complete=new Map(),uploaded=[];
+  const reject=()=>Response.json({status:0});
+  async function attachment(request,route) {
+    if(request.method!=='POST')return reject();
+    const form=await request.formData();
+    if(route==='upload/create-log') {
+      const fields=[...form];
+      if(fields.length!==1)return reject();
+      const [[flag,value]]=fields;
+      const log=JSON.parse(value),bytes=expected.get(log?.name);
+      if(!bytes || allocated.has(log.name) || !/^[a-f0-9]{32}$/.test(flag) || log.fileFlag!==flag ||
+         log.parent_id!=='274' || log.fileSize!==String(bytes.length) || log.chunks!=='1')return reject();
+      const id=String(9001+allocated.size);
+      allocated.set(log.name,{id,flag});
+      return Response.json({status:1,data:{[flag]:{status:1,fileInfo:{id,file_name:log.name},notUploaded:[0]}}});
+    }
+    const name=form.get('name'),part=form.get('file'),ticket=allocated.get(name);
+    if(!ticket || form.get('fileId')!==ticket.id || form.get('fileFlag')!==ticket.flag ||
+       part?.name!==name || part.size!==expected.get(name).length || form.get('size')!==String(part.size) ||
+       [...form.values()].filter(value=>typeof value!=='string').length!==1 ||
+       !Buffer.from(await part.arrayBuffer()).equals(expected.get(name)) || complete.has(name))return reject();
+    complete.set(name,ticket.id);
+    uploaded.push(name);
+    return Response.json({status:1});
+  }
+  async function echo(request) {
+    const route=new URL(request.url).searchParams.get('r');
+    if(route==='upload/create-log'||route==='upload/upload-file') {
+      try{return await attachment(request,route);}catch{return reject();}
+    }
+    const reply=await handle(request);
+    if(route!=='experiment/view-exp'||!complete.size||!reply.ok)return reply;
+    const json=await reply.json();
+    if(typeof json.data?.contentHtml==='string') {
+      const filesHtml=[...complete].map(([name,id])=>'<div class="file_up_box" data-id="'+id+
+        '"><input name="file_name" value="'+escape(name)+'"></div>').join('');
+      const relay=/<section modul_part data-type="upload_file_data"><input class="modul_part_id" data-id="274"[^>]*><input class="title_input"[^>]*>/;
+      json.data.contentHtml=json.data.contentHtml.replace(relay,element=>element+filesHtml);
+    }
+    return Response.json(json);
+  }
+  return {handle:echo,uploaded};
 }
 
 // A complete in-memory route set for an import -> model -> save -> retry

@@ -1,0 +1,113 @@
+/* Keep the full-window, three-step layout. Review and its actions still
+   use the same controls as a WorkBuddy window. */
+.standalone{font-size:15px;--bg:#f4f7f6}
+.standalone .topbar{display:grid;grid-template-columns:1fr auto 1fr;gap:16px;height:70px;padding-inline:clamp(20px,4vw,65px)}
+.standalone .topbar .brand{gap:10px;font-size:17px}
+.standalone .brand svg{width:32px;height:32px}
+.standalone nav button[aria-current=step]{cursor:default}
+.standalone .top-actions>button{font-size:14px;min-height:37px}
+.standalone .layout{padding:clamp(28px,5.6vh,70px) 24px 38px}
+.standalone[data-view="2"] .layout,.standalone:has(#libraryQuick:not([hidden]),#photoReview:not([hidden])) .layout{padding-top:18px}
+.standalone .page{max-width:810px}
+.standalone #step1[data-photos=true]{max-width:1140px}
+.standalone #step2{max-width:1010px}
+.standalone #step3{max-width:745px;margin-top:0}
+.standalone h1{font-size:26px;letter-spacing:-.02em}
+.standalone h2{font-size:17px}
+.standalone .sheet{box-shadow:var(--shadow);border-radius:17px}
+.standalone #libraryCurrent,.standalone #receiptStrip,.standalone #revisionNotice,.standalone #syncWarning{max-width:1010px}
+.standalone[data-view="3"] #libraryCurrent,.standalone[data-view="3"] #receiptStrip{max-width:745px}
+.standalone[data-view="3"] #libraryCurrent,.standalone #backFromImport{display:none}
+.standalone .import-sheet #extrasPanel{border-bottom:1px solid var(--line)}
+.standalone #serviceButton{color:var(--dark);font-weight:550;font-size:13px;margin-right:auto;overflow-wrap:anywhere;white-space:normal;text-align:left;padding-inline:1px}
+.standalone #folderPane{padding:3px 0 24px}
+.standalone #folderPane p,.standalone #folderPlace{font-size:14px;color:var(--muted);margin-top:6px;line-height:1.7}
+.standalone #folderPlace{margin:20px 0;background:var(--weak);padding:11px 16px;border-radius:10px}
+.standalone #folderPlace button{flex-shrink:0}
+.standalone #homePath{font-size:14px;color:var(--ink);overflow-wrap:anywhere}
+.standalone #homeChecked{display:block;margin-right:auto;color:var(--muted);font-size:13px}
+.standalone #folderActions{flex-wrap:wrap;gap:9px}
+.standalone #checkNow{min-height:42px}
+.standalone #step1[data-inbox=true] :is(#extrasPanel,#normalActions){display:none}
+.standalone #step1:has(#filePane[hidden],#dropArea[data-picked=true]) #usePhotoExample{display:none}
+.standalone #homeHistory{margin:0;min-height:36px;font-size:14px;color:var(--dark);white-space:nowrap}
+.standalone #quickStatus{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.standalone #reviewNotesPanel{margin:0 0 10px}
+.standalone #reviewNotesPanel summary{font-size:13px}
+.standalone #askAgain{font-size:13px}
+.standalone #photoReady{padding-block:6px 9px}
+.standalone #step1[data-photos=true]:has(#photoReady:not([hidden])) .import-sheet{padding-bottom:18px}
+.standalone #photoReady .check{margin-top:18px}
+.standalone #photoReady #extrasPanel{border-top:1px solid var(--line);margin:18px 0 10px;padding-block:14px}
+.standalone #photoReady #imageActions{position:static}
+.standalone #photoReady #imageActions>.hint{padding-top:3px;overflow-wrap:anywhere}
+.standalone #photoReady #imageActions .import-actions{gap:8px;padding:18px 0 6px}
+.standalone #photoReady #imageActions .back{margin-right:auto;padding-left:0}
+.standalone #photoReady #serviceButton{max-width:100%}
+.standalone #saveSheet{padding-bottom:22px}
+.standalone #accountPanel{padding-block:20px}
+.standalone .sticky-actions [data-go="1"]{margin-right:auto}
+.standalone #appendFiles:not(.primary){background:transparent;border-color:transparent;font-size:13px}
+.standalone #networkSettings #deviceChoice{display:flex;align-items:center;gap:7px;font-weight:500}
+.standalone #keepService{margin:0;width:16px;height:16px;accent-color:var(--accent)}
+.standalone #modelOptions{margin-top:14px}
+.standalone #modelOptions summary{font-size:14px;font-weight:550;color:var(--dark)}
+.standalone #apiChat,.standalone #apiReorganize:disabled,.standalone #openChat:disabled{display:none}
+.standalone #apiReorganize{color:var(--dark);border-color:var(--line)}
+.standalone #reviewExtras:has(#shelfDraft[hidden]){display:none}
+@media(max-height:810px){
+ .standalone .layout{padding-block:24px}
+ .standalone .topbar{height:62px}
+ .standalone .lede{margin:6px 0 18px}
+}
+@media(max-width:880px){
+ .standalone .topbar{padding:0 20px;gap:9px;grid-template-columns:auto 1fr auto}
+ .standalone #normalActions{gap:9px;flex-wrap:wrap}
+}
+@media(max-width:750px){
+ .standalone .topbar{grid-template-columns:1fr auto;gap:7px;height:auto;padding:10px 15px 8px}
+ .standalone .topbar nav{grid-column:1/-1;grid-row:2;width:100%}
+ .standalone .topbar nav i{flex:1}
+ .standalone .topbar .brand{font-size:16px;gap:6px}
+ .standalone .topbar .brand svg{width:27px;height:27px}
+ .standalone .topbar nav button{min-height:32px;padding:2px 6px}
+ .standalone .top-actions>button{font-size:13px;min-height:32px;padding:5px 7px}
+ .standalone .layout{padding:20px 15px}
+ .standalone h1{font-size:22px}
+ .standalone .topbar nav b{width:21px;height:21px}
+ .standalone #libraryQuick{flex-direction:row;align-items:center;gap:4px}
+ .standalone #libraryQuick>.inline{flex-shrink:0}
+ .standalone #folderActions #homeChecked{width:100%}
+ .standalone #step2 .page-head{align-items:center}
+ .standalone #serviceButton{max-width:100%}
+}
+@media(max-width:540px){
+ .standalone #serviceButton{flex-basis:100%;padding:4px 0;min-height:25px}
+ .standalone #normalActions{padding-top:9px}
+ .standalone #step2 .page-head>div:first-child{flex-basis:100%}
+ .standalone .sticky-actions .inline{width:100%;justify-content:flex-end;gap:7px}
+ .standalone .sticky-actions .inline:has(#quickSave[hidden]):has(#openChat:disabled){display:none}
+ .standalone #quickSave{flex:1;font-size:13px;padding:10px 8px}
+ .standalone #openChat{font-size:13px;padding-inline:8px}
+ .standalone .source-switch{justify-content:space-between;gap:6px}
+ .standalone .source-switch button{font-size:13px}
+}
+@media(max-width:390px){
+ .standalone .source-switch svg,.standalone .top-actions .glyph{display:none}
+ .standalone .topbar{padding-inline:10px}
+ .standalone .layout{padding-inline:9px}
+ .standalone .topbar .brand{font-size:14px}
+}
+
+.standalone #settings[data-setup]>:not(.between,#networkSettings),
+.standalone #settings[data-setup] #networkSettings>summary{display:none}
+.standalone #settings[data-setup] #networkSettings{border:0;padding-bottom:0}
+.standalone #settings[data-setup] #serviceIntro{margin-top:0}
+.standalone #addReviewNotes:disabled{display:none}
+.standalone #referenceTemplate label{display:block;margin:12px 0 6px}
+.standalone #appendFiles:not(.primary){margin-right:auto}
+.standalone .sticky-actions:has(#appendFiles:not([hidden])) [data-go="1"]{margin-right:4px}
+.standalone #appendFiles:not(.primary)::before{content:'';height:14px;border-left:1px solid var(--line);margin:0 6px 0 0}
+.standalone #saveSheet>.actions{padding-top:16px}
+.standalone #step2 .page-head .tools{min-width:0}
+@media(max-width:540px){.standalone #appendFiles:not(.primary)::before{display:none}}

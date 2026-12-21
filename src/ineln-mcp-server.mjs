@@ -13,6 +13,7 @@ import { dailyBundle, optionalSections, sectionOfEditor, sections, isEditorType 
 import { listTargets } from './ineln-targets-attachments.mjs';
 import { AuthError, createAuthSession, DEFAULT_AUTH_BASE, DEFAULT_ELN_BASE } from './ineln-auth.mjs';
 import { createCredentialStore } from './credential-store.mjs';
+import { appVersion } from './app-version.mjs';
 import { recordTools, skillFile } from './record-tools.mjs';
 
 class ToolError extends Error {}
@@ -493,7 +494,7 @@ async function dispatch(req, deps) {
       const wanted = req.params?.protocolVersion;
       return result({
         protocolVersion: supportedVersions.includes(wanted) ? wanted : supportedVersions[0],
-        capabilities: { tools: {} }, serverInfo: { name: deps.organizeOnly?'ineln-organize':'ineln-draft', version: '1.1.0' },
+        capabilities: { tools: {} }, serverInfo: { name: deps.organizeOnly?'ineln-organize':'ineln-draft', version: appVersion },
       });
     }
     case 'ping': return result({});

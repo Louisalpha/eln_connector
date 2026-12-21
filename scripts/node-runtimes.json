@@ -1,0 +1,29 @@
+{
+  "version": "24.24.0",
+  "baseUrl": "https://nodejs.org/download/release/v24.24.0/",
+  "checksumsSha256": "b32739fdcdf461db1b6a446350f9fbc8fe147e65bc38976015c6553181de21cb",
+  "licenseSha256": "0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b",
+  "platforms": {
+    "win-x64": {
+      "archive": "node-v24.24.0-win-x64.zip",
+      "archiveSha256": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+      "file": "win-x64/node.exe",
+      "sha256": "48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e",
+      "size": 91081032
+    },
+    "darwin-arm64": {
+      "archive": "node-v24.24.0-darwin-arm64.tar.gz",
+      "archiveSha256": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+      "file": "darwin-arm64/node",
+      "sha256": "83f766c7d54f39f0f8f99bf6ae4364c1db505399c2fb270155d3d975d2789c37",
+      "size": 122846176
+    },
+    "darwin-x64": {
+      "archive": "node-v24.24.0-darwin-x64.tar.gz",
+      "archiveSha256": "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+      "file": "darwin-x64/node",
+      "sha256": "2e7ddcf69ddc3c213d7bf1e9d01cfa979e8b2d55473968f74c3f2f8d7de987b1",
+      "size": 126295280
+    }
+  }
+}

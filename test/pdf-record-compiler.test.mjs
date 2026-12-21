@@ -133,7 +133,7 @@ test('annotation subtypes, rich markup, alternate widget appearance and DCT JPEG
   w.obj(1,'<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [20 0 R] >> >>');
   w.obj(2,'<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
   w.obj(3,'<< /Type /Page /Parent 2 0 R /Annots ['+refs+'] /Resources << /Font << /F << /Encoding /WinAnsiEncoding >> >> /XObject << /Photo 6 0 R >> >> /Contents 4 0 R >>');
-  w.obj(4,stream('','BT /F 12 Tf 30 700 Td (Results) Tj 0 -20 TD (Card \\200) Tj ET q 20 0 0 45 30 200 cm /Photo Do Q'));
+  w.obj(4,stream('','BT /F 12 Tf 30 700 Td (Results) Tj 0 -20 TD (Card \\200 \\223\\226\\224 \\231\\237) Tj ET q 20 0 0 45 30 200 cm /Photo Do Q'));
   // A one-pixel grayscale JPEG with zero DC coefficient and EOB.
   const segment = (marker, data) => [255,marker,(data.length+2)>>8,(data.length+2)&255,...data];
   const huffman = kind => [kind,1,...Array(15).fill(0),0];
@@ -148,7 +148,7 @@ test('annotation subtypes, rich markup, alternate widget appearance and DCT JPEG
   w.obj(21,stream('/Subtype /Form /BBox [0 0 100 20]','BT /F 10 Tf (Reviewed) Tj ET'));
   w.trailer();
   const b = compilePdfBuffer(w.bytes(),{localMediaReferences:true});
-  assert.match(b.resultsHtml,/Card €/);
+  assert.match(b.resultsHtml,/Card € “–” ™Ÿ/);
   assert.match(b.resultsHtml,/纸 &amp; ink/);
   assert.match(b.resultsHtml,/Reviewed/);
   for (const type of annotations) assert.ok(b.auditNotes.some(s=>s.includes('note-'+type)));
